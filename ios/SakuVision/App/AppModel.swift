@@ -1,0 +1,394 @@
+import AVFoundation
+import AudioToolbox
+import Foundation
+import Combine
+import MediaPlayer
+import UIKit
+
+/// The conversation loop:
+///   wake (glasses tap / capture button / wake word / in-app button / headset tap)
+///   -> camera frame is grabbed and uploaded while you are still talking
+///   -> on-device speech recognition ends the utterance after a short silence
+///   -> `ask` goes to the server; sentences stream back and are spoken as they arrive
+///   -> follow-up window: keep talking without another tap.
+@MainActor
+final class AppModel: ObservableObject {
+  enum Phase: String {
+    case idle = "Ready"
+    case listening = "Listening"
+    case thinking = "Thinking"
+    case speaking = "Speaking"
+  }
+
+  struct Line: Identifiable {
+    let id = UUID()
+    let fromUser: Bool
+    var text: String
+  }
+
+  @Published var settings: AppSettings {
+    didSet {
+      guard settings != oldValue else { return }
+      settings.save()
+      applySettings()
+    }
+  }
+  @Published private(set) var phase: Phase = .idle
+  @Published private(set) var transcript: [Line] = []
+  @Published private(set) var lastLatency: String = ""
+  @Published private(set) var profileDaysLeft: Int? = ProvisioningInfo.daysLeft()
+
+  let server: ServerLink
+  let glasses = GlassesManager()
+  let listener = SpeechListener()
+  let speaker = Speaker()
+
+  /// Accepting an utterance without a wake word until this time.
+  private var armedUntil = Date.distantPast
+  private var currentAskID: String?
+  private var askSentAt = Date()
+  private var watchdog: DispatchWorkItem?
+  private var stateTimer: Timer?
+  private var frameSentForWake = false
+  private var frameInFlight = false
+  private var started = false
+
+  init() {
+    let s = AppSettings.load()
+    settings = s
+    server = ServerLink(settings: s)
+  }
+
+  // MARK: - Startup
+
+  func start() {
+    guard !started else { return }
+    started = true
+    applySettings()
+    AudioSessionController.shared.prepare()
+    AudioSessionController.shared.onRouteOrInterruptionChange = { [weak self] in
+      self?.listener.routeChanged()
+    }
+    wire()
+    glasses.start()
+    server.start()
+    setupRemoteCommands()
+    Task {
+      if await listener.requestAuthorization() {
+        refreshListening()
+      } else {
+        speaker.sayLocal("Microphone or speech permission is off. Turn it on in Settings.")
+      }
+    }
+    stateTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+      Task { @MainActor in
+        self?.profileDaysLeft = ProvisioningInfo.daysLeft()
+        self?.sendState()
+      }
+    }
+  }
+
+  private func applySettings() {
+    listener.silenceSeconds = settings.silenceSeconds
+    speaker.configure(voiceIdentifier: settings.voiceIdentifier, rate: settings.speechRate)
+    server.update(settings: settings)
+    refreshListening()
+  }
+
+  private func wire() {
+    glasses.onTrigger = { [weak self] _ in self?.wake() }
+    glasses.onStateChange = { [weak self] in self?.sendState() }
+
+    listener.onSpeechStarted = { [weak self] text in self?.speechStarted(text) }
+    listener.onPartial = { [weak self] text in self?.partialHeard(text) }
+    listener.onUtterance = { [weak self] text in self?.utterance(text) }
+
+    speaker.onFinished = { [weak self] _ in self?.answerSpoken() }
+
+    server.onMessage = { [weak self] msg in self?.serverMessage(msg) }
+    server.onConnected = { [weak self] in self?.sendState() }
+  }
+
+  // MARK: - Listening policy
+
+  /// The recognizer runs when we might act on speech: always in wake-word mode,
+  /// otherwise only while armed (after a tap / during the follow-up window) or while
+  /// speaking (so the user can talk over an answer).
+  private func refreshListening() {
+    guard listener.authorized else { return }
+    let wantListening: Bool
+    switch phase {
+    case .listening: wantListening = true
+    case .speaking: wantListening = settings.voiceBargeIn || settings.wakeWordMode
+    case .thinking: wantListening = settings.wakeWordMode
+    case .idle: wantListening = settings.wakeWordMode || Date() < armedUntil
+    }
+    if wantListening { listener.start() } else { listener.stop() }
+  }
+
+  private func set(_ p: Phase) {
+    phase = p
+    refreshListening()
+    sendState()
+  }
+
+  // MARK: - Wake
+
+  /// Push-to-talk from any source. Tapping while it talks or thinks stops it.
+  func wake() {
+    switch phase {
+    case .speaking, .thinking:
+      interrupt()
+      arm(for: 10)
+    case .listening:
+      // Second tap while listening: cancel.
+      armedUntil = .distantPast
+      set(.idle)
+      return
+    case .idle:
+      arm(for: 10)
+    }
+    earcon()
+    sendFrameEarly()
+  }
+
+  private func arm(for seconds: Double) {
+    armedUntil = Date().addingTimeInterval(seconds)
+    listener.reset()
+    set(.listening)
+    // Drop back to idle if nothing is said.
+    let deadline = armedUntil
+    Task { @MainActor [weak self] in
+      try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000) + 200_000_000)
+      guard let self, self.phase == .listening, self.armedUntil == deadline, self.listener.partial.isEmpty
+      else { return }
+      self.set(.idle)
+    }
+  }
+
+  /// Grab a camera frame now and upload it while the user is still talking.
+  private func sendFrameEarly() {
+    guard settings.useCamera, server.isConnected else { return }
+    frameSentForWake = true
+    frameInFlight = true
+    Task {
+      defer { frameInFlight = false }
+      guard let frame = await glasses.captureFrame() else { return }
+      server.send([
+        "t": "frame", "jpeg": frame.0.base64EncodedString(), "src": "glasses", "w": frame.1, "h": frame.2,
+      ])
+    }
+  }
+
+  // MARK: - Speech events
+
+  private func speechStarted(_ text: String) {
+    bargeInIfNeeded(text)
+  }
+
+  /// Talking over an answer stops it. Two words are required so a cough or a bit of
+  /// echo from the speaker doesn't cut the answer off.
+  private func bargeInIfNeeded(_ text: String) {
+    guard phase == .speaking, settings.voiceBargeIn, text.split(separator: " ").count >= 2 else { return }
+    interrupt()
+    armedUntil = Date().addingTimeInterval(10)
+    set(.listening)
+  }
+
+  private func partialHeard(_ text: String) {
+    bargeInIfNeeded(text)
+    // Wake-word mode: start the camera as soon as the wake word is heard.
+    if settings.wakeWordMode, phase == .idle, !frameSentForWake, AppModel.stripWakeWord(text) != nil {
+      sendFrameEarly()
+    }
+  }
+
+  private func utterance(_ raw: String) {
+    var text = raw
+    let armed = Date() < armedUntil || phase == .listening
+    if !armed {
+      guard settings.wakeWordMode, let stripped = AppModel.stripWakeWord(raw) else { return }
+      text = stripped
+      if text.isEmpty {
+        // Just "hey claude": arm and wait for the question.
+        earcon()
+        if !frameSentForWake { sendFrameEarly() }
+        arm(for: 10)
+        return
+      }
+    } else if let stripped = AppModel.stripWakeWord(raw), !stripped.isEmpty {
+      text = stripped
+    }
+    ask(text)
+  }
+
+  static func stripWakeWord(_ text: String) -> String? {
+    let lower = text.lowercased()
+    for w in AppSettings.wakeWords where lower.hasPrefix(w) {
+      let rest = text.dropFirst(w.count)
+      return rest.trimmingCharacters(in: CharacterSet(charactersIn: " ,.!?").union(.whitespaces))
+    }
+    return nil
+  }
+
+  // MARK: - Ask / answer
+
+  func ask(_ text: String) {
+    guard server.isConnected else {
+      speaker.sayLocal("I can't reach the server.")
+      set(.idle)
+      return
+    }
+    if let old = currentAskID { server.send(["t": "cancel", "id": old]) }
+    let id = UUID().uuidString
+    currentAskID = id
+    askSentAt = Date()
+    transcript.append(Line(fromUser: true, text: text))
+    trimTranscript()
+    let useFrame = settings.useCamera
+    if frameInFlight {
+      // The wake-time frame is still on its way (camera just started): give it up to
+      // 1.5 s so the question is answered with the picture, not without it.
+      Task { @MainActor [weak self] in
+        let deadline = Date().addingTimeInterval(1.5)
+        while let self, self.frameInFlight, Date() < deadline {
+          try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        guard let self, self.currentAskID == id else { return }
+        self.server.send(["t": "ask", "id": id, "text": text, "useFrame": useFrame])
+      }
+    } else {
+      server.send(["t": "ask", "id": id, "text": text, "useFrame": useFrame])
+    }
+    frameSentForWake = false
+    armedUntil = .distantPast
+    set(.thinking)
+    startWatchdog(seconds: 20)
+  }
+
+  func interrupt() {
+    if let id = currentAskID { server.send(["t": "cancel", "id": id]) }
+    currentAskID = nil
+    watchdog?.cancel()
+    speaker.stop()
+  }
+
+  private func startWatchdog(seconds: Double) {
+    watchdog?.cancel()
+    let id = currentAskID
+    let work = DispatchWorkItem { [weak self] in
+      Task { @MainActor in
+        guard let self, self.currentAskID == id, self.phase == .thinking else { return }
+        self.currentAskID = nil
+        self.speaker.sayLocal("No answer from the server.")
+        self.set(.idle)
+      }
+    }
+    watchdog = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
+  }
+
+  private func serverMessage(_ m: [String: Any]) {
+    guard let t = m["t"] as? String else { return }
+    let id = m["id"] as? String
+    switch t {
+    case "say":
+      guard let id, id == currentAskID, let text = m["text"] as? String else { return }
+      let seq = (m["seq"] as? Int) ?? (m["seq"] as? NSNumber)?.intValue ?? 0
+      watchdog?.cancel()
+      if seq == 0 {
+        lastLatency = String(format: "%.1f s to first word", Date().timeIntervalSince(askSentAt))
+        transcript.append(Line(fromUser: false, text: text))
+      } else if let last = transcript.indices.last, !transcript[last].fromUser {
+        transcript[last].text += " " + text
+      }
+      if phase != .speaking { set(.speaking) }
+      speaker.enqueue(id: id, seq: seq, text: text)
+    case "working":
+      guard id == currentAskID else { return }
+      startWatchdog(seconds: 180)  // tool work can take a while
+    case "done":
+      guard let id, id == currentAskID else { return }
+      watchdog?.cancel()
+      speaker.markDone(id: id)
+      if phase == .thinking {
+        // Answer with no speakable text.
+        currentAskID = nil
+        followUp()
+      }
+    case "error":
+      if id == nil || id == currentAskID {
+        watchdog?.cancel()
+        currentAskID = nil
+        let text = (m["text"] as? String) ?? "Something went wrong."
+        transcript.append(Line(fromUser: false, text: text))
+        speaker.sayLocal(text)
+        set(.speaking)
+      }
+    default:
+      break
+    }
+  }
+
+  private func answerSpoken() {
+    currentAskID = nil
+    followUp()
+  }
+
+  private func followUp() {
+    glasses.scheduleCameraStop(after: settings.cameraIdleSeconds)
+    armedUntil = Date().addingTimeInterval(settings.followUpSeconds)
+    listener.reset()
+    set(settings.followUpSeconds > 0 ? .listening : .idle)  // follow-up without a new tap
+    let deadline = armedUntil
+    Task { @MainActor [weak self] in
+      try? await Task.sleep(nanoseconds: UInt64(max(0, deadline.timeIntervalSinceNow) * 1_000_000_000) + 200_000_000)
+      guard let self, self.armedUntil == deadline, self.phase == .listening, self.listener.partial.isEmpty
+      else { return }
+      self.set(.idle)
+    }
+  }
+
+  private func trimTranscript() {
+    if transcript.count > 40 { transcript.removeFirst(transcript.count - 40) }
+  }
+
+  // MARK: - State reporting
+
+  func sendState() {
+    guard server.isConnected else { return }
+    server.send([
+      "t": "state",
+      "glasses": glasses.snapshot(),
+      "app": [
+        "listening": listener.isRunning,
+        "mode": settings.wakeWordMode ? "wake" : "tap",
+        "phase": phase.rawValue,
+        "glassesMic": AudioSessionController.shared.usingGlassesMic,
+        "profileDaysLeft": profileDaysLeft.map { $0 as Any } ?? NSNull(),
+        "background": UIApplication.shared.applicationState == .background,
+      ],
+    ])
+  }
+
+  // MARK: - Feedback and fallback triggers
+
+  private func earcon() {
+    // Short system "begin" tone.
+    AudioServicesPlaySystemSound(1113)
+  }
+
+  /// Fallback trigger: when no DAT session holds the touchpad, a tap on the glasses acts
+  /// like a headset play/pause button. Not guaranteed to reach a non-media app; harmless if not.
+  private func setupRemoteCommands() {
+    let c = MPRemoteCommandCenter.shared()
+    for command in [c.togglePlayPauseCommand, c.playCommand, c.pauseCommand] {
+      command.isEnabled = true
+      command.addTarget { [weak self] _ in
+        Task { @MainActor in self?.wake() }
+        return .success
+      }
+    }
+    MPNowPlayingInfoCenter.default().nowPlayingInfo = [MPMediaItemPropertyTitle: "SakuVision"]
+  }
+}

@@ -1,0 +1,133 @@
+import AVFoundation
+import Combine
+
+/// Speaks server sentences as they stream in, strictly in `seq` order, through the
+/// shared audio session (the glasses speakers when connected).
+@MainActor
+final class Speaker: NSObject, ObservableObject {
+  @Published private(set) var isSpeaking = false
+
+  /// All queued sentences for the current answer have been spoken.
+  var onFinished: ((String) -> Void)?
+
+  private let synth = AVSpeechSynthesizer()
+  private var answerID: String?
+  private var pending: [Int: String] = [:]
+  private var nextSeq = 0
+  private var inFlight = 0
+  private var answerDone = false
+  private var voice: AVSpeechSynthesisVoice?
+  private var rate: Float = AVSpeechUtteranceDefaultSpeechRate
+
+  override init() {
+    super.init()
+    synth.delegate = self
+    synth.usesApplicationAudioSession = true
+  }
+
+  func configure(voiceIdentifier: String, rate: Float) {
+    self.rate = max(AVSpeechUtteranceMinimumSpeechRate, min(rate, AVSpeechUtteranceMaximumSpeechRate))
+    if !voiceIdentifier.isEmpty, let v = AVSpeechSynthesisVoice(identifier: voiceIdentifier) {
+      voice = v
+    } else {
+      voice = Speaker.bestVoice()
+    }
+  }
+
+  static func bestVoice() -> AVSpeechSynthesisVoice? {
+    let english = AVSpeechSynthesisVoice.speechVoices().filter { $0.language == "en-US" }
+    func rank(_ v: AVSpeechSynthesisVoice) -> Int {
+      switch v.quality {
+      case .premium: return 3
+      case .enhanced: return 2
+      default: return 1
+      }
+    }
+    return english.max { rank($0) < rank($1) } ?? AVSpeechSynthesisVoice(language: "en-US")
+  }
+
+  static func availableVoices() -> [AVSpeechSynthesisVoice] {
+    AVSpeechSynthesisVoice.speechVoices()
+      .filter { $0.language.hasPrefix("en") }
+      .sorted { ($0.quality.rawValue, $0.name) > ($1.quality.rawValue, $1.name) }
+  }
+
+  /// A sentence for answer `id`. A new id drops whatever was playing.
+  func enqueue(id: String, seq: Int, text: String) {
+    if answerID != id { reset(for: id) }
+    pending[seq] = text
+    drain()
+  }
+
+  /// The server says the answer is complete.
+  func markDone(id: String) {
+    guard answerID == id else { return }
+    answerDone = true
+    finishIfIdle()
+  }
+
+  /// Speak something local (errors, status) as its own answer.
+  func sayLocal(_ text: String) {
+    let id = "local-\(UUID().uuidString)"
+    enqueue(id: id, seq: 0, text: text)
+    markDone(id: id)
+  }
+
+  func stop() {
+    synth.stopSpeaking(at: .immediate)
+    answerID = nil
+    pending.removeAll()
+    inFlight = 0
+    isSpeaking = false
+  }
+
+  private func reset(for id: String) {
+    synth.stopSpeaking(at: .immediate)
+    answerID = id
+    pending.removeAll()
+    nextSeq = 0
+    inFlight = 0
+    answerDone = false
+  }
+
+  private func drain() {
+    while let text = pending.removeValue(forKey: nextSeq) {
+      nextSeq += 1
+      let u = AVSpeechUtterance(string: text)
+      u.voice = voice
+      u.rate = rate
+      u.prefersAssistiveTechnologySettings = false
+      inFlight += 1
+      isSpeaking = true
+      synth.speak(u)
+    }
+  }
+
+  private func finishIfIdle() {
+    guard inFlight == 0, answerDone, let id = answerID else { return }
+    isSpeaking = false
+    answerID = nil
+    onFinished?(id)
+  }
+
+  fileprivate func utteranceEnded() {
+    inFlight = max(0, inFlight - 1)
+    if inFlight == 0 {
+      if pending.isEmpty && !answerDone {
+        // Waiting for more sentences from the server.
+        isSpeaking = false
+      }
+      finishIfIdle()
+    }
+  }
+}
+
+extension Speaker: AVSpeechSynthesizerDelegate {
+  nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+    Task { @MainActor in self.utteranceEnded() }
+  }
+
+  nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+    // stop()/reset() already cleared the counters; nothing to do.
+  }
+}

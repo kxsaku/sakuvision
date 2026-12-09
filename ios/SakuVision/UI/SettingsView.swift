@@ -1,0 +1,129 @@
+import AVFoundation
+import MWDATCore
+import SwiftUI
+
+struct SettingsView: View {
+  @EnvironmentObject var model: AppModel
+  @EnvironmentObject var glasses: GlassesManager
+  @Environment(\.dismiss) private var dismiss
+  @State private var draft = AppSettings()
+  @State private var voices: [AVSpeechSynthesisVoice] = []
+  @State private var confirmUnregister = false
+
+  var body: some View {
+    NavigationStack {
+      Form {
+        Section {
+          TextField("Server address", text: $draft.host)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .keyboardType(.URL)
+          Stepper("Port \(draft.port)", value: $draft.port, in: 1...65535)
+          SecureField("Token", text: $draft.token)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+          Button("Paste token from clipboard") {
+            if let s = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines) {
+              draft.token = s
+            }
+          }
+        } header: {
+          Text("Server")
+        } footer: {
+          Text("docker-host over Tailscale: 100.77.187.77, port 18790.")
+        }
+
+        Section {
+          Toggle("Always listen for \"Hey Claude\"", isOn: $draft.wakeWordMode)
+          Toggle("Attach what the glasses see", isOn: $draft.useCamera)
+          Toggle("Talking over an answer stops it", isOn: $draft.voiceBargeIn)
+        } header: {
+          Text("Behaviour")
+        } footer: {
+          Text(
+            "Off: double-tap the glasses (or press the capture button) to talk. On: the glasses microphone stays open, which switches glasses audio to call quality."
+          )
+        }
+
+        Section("Timing") {
+          LabeledSlider(
+            title: "End of sentence after", value: $draft.silenceSeconds, range: 0.3...1.5, step: 0.05, unit: "s")
+          LabeledSlider(
+            title: "Follow-up window", value: $draft.followUpSeconds, range: 0...20, step: 1, unit: "s")
+          LabeledSlider(
+            title: "Camera stays on for", value: $draft.cameraIdleSeconds, range: 0...120, step: 5, unit: "s")
+        }
+
+        Section("Voice") {
+          Picker("Voice", selection: $draft.voiceIdentifier) {
+            Text("Best available").tag("")
+            ForEach(voices, id: \.identifier) { v in
+              Text("\(v.name) (\(qualityName(v.quality)))").tag(v.identifier)
+            }
+          }
+          LabeledSlider(
+            title: "Speed",
+            value: Binding(get: { Double(draft.speechRate) }, set: { draft.speechRate = Float($0) }),
+            range: 0.4...0.65, step: 0.01, unit: "")
+        }
+
+        Section("Glasses") {
+          LabeledContent("Registration", value: glasses.registration.description)
+          LabeledContent("Session", value: glasses.sessionState.description)
+          LabeledContent("Buttons", value: glasses.inputsActive ? "Active" : "Not active")
+          Button("Connect glasses in Meta AI") { Task { await glasses.register() } }
+          Button("Allow glasses camera") { Task { await glasses.requestCameraPermission() } }
+          Button("Disconnect this app from the glasses", role: .destructive) { confirmUnregister = true }
+        }
+      }
+      .navigationTitle("Settings")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+        ToolbarItem(placement: .confirmationAction) {
+          Button("Save") {
+            model.settings = draft
+            dismiss()
+          }
+          .fontWeight(.semibold)
+        }
+      }
+      .confirmationDialog("Disconnect SakuVision from your glasses?", isPresented: $confirmUnregister) {
+        Button("Disconnect", role: .destructive) { Task { await glasses.unregister() } }
+      }
+      .onAppear {
+        draft = model.settings
+        voices = Speaker.availableVoices()
+      }
+    }
+  }
+
+  private func qualityName(_ q: AVSpeechSynthesisVoiceQuality) -> String {
+    switch q {
+    case .premium: return "Premium"
+    case .enhanced: return "Enhanced"
+    default: return "Default"
+    }
+  }
+}
+
+struct LabeledSlider: View {
+  let title: String
+  @Binding var value: Double
+  let range: ClosedRange<Double>
+  let step: Double
+  let unit: String
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 4) {
+      HStack {
+        Text(title)
+        Spacer()
+        Text(String(format: step < 1 ? "%.2f%@" : "%.0f%@", value, unit.isEmpty ? "" : " " + unit))
+          .foregroundStyle(.secondary)
+          .monospacedDigit()
+      }
+      Slider(value: $value, in: range, step: step)
+    }
+  }
+}

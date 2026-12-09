@@ -1,0 +1,50 @@
+import Foundation
+
+/// Everything the user can change. Stored as one JSON blob in UserDefaults.
+struct AppSettings: Codable, Equatable {
+  var host: String = "100.77.187.77"
+  var port: Int = 18790
+  var token: String = ""
+  /// false = tap mode (double-tap the glasses / press the button, then talk).
+  /// true = always listening, only acts on "hey claude" / "claude" / "jarvis".
+  var wakeWordMode: Bool = false
+  /// AVSpeechSynthesisVoice identifier; empty = best available en-US voice.
+  var voiceIdentifier: String = ""
+  var speechRate: Float = 0.53
+  /// Seconds of silence that end an utterance.
+  var silenceSeconds: Double = 0.6
+  /// Keep the glasses camera streaming this long after the last exchange (camera LED + battery).
+  var cameraIdleSeconds: Double = 20
+  /// After an answer, keep listening this long for a follow-up without a new tap.
+  var followUpSeconds: Double = 8
+  /// Attach a glasses camera frame to every question.
+  var useCamera: Bool = true
+  /// Talking over an answer stops it.
+  var voiceBargeIn: Bool = true
+
+  static let wakeWords = ["hey claude", "hey, claude", "okay claude", "ok claude", "claude", "jarvis", "hey jarvis"]
+
+  var webSocketURL: URL? {
+    var c = URLComponents()
+    c.scheme = "ws"
+    c.host = host.trimmingCharacters(in: .whitespaces)
+    c.port = port
+    c.path = "/ws"
+    return c.url
+  }
+
+  private static let key = "sakuvision.settings.v1"
+
+  static func load() -> AppSettings {
+    guard let data = UserDefaults.standard.data(forKey: key),
+      let s = try? JSONDecoder().decode(AppSettings.self, from: data)
+    else { return AppSettings() }
+    return s
+  }
+
+  func save() {
+    if let data = try? JSONEncoder().encode(self) {
+      UserDefaults.standard.set(data, forKey: AppSettings.key)
+    }
+  }
+}

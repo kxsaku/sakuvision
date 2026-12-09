@@ -1,0 +1,111 @@
+name: Build iOS app
+
+# Builds an UNSIGNED SakuVision.ipa on GitHub's free macOS runners (public repo = free minutes).
+# The server on docker-host signs it with a free Apple ID and installs it on the iPhone.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "ios/**"
+      - ".github/workflows/ios.yml"
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "Runner image (macos-26, or a newer one if the SDK needs a newer Swift)"
+        required: false
+        default: "macos-26"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ios-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner || 'macos-26' }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Use the newest Xcode on the runner
+        run: |
+          # DAT 1.1.1 needs Xcode 26.4+; its binary interfaces were built with Swift 6.4.
+          XCODE=$(ls -d /Applications/Xcode_*.app | grep -v -i beta | sort -V | tail -1)
+          echo "Using $XCODE"
+          sudo xcode-select -s "$XCODE/Contents/Developer"
+          xcodebuild -version
+          swift --version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Resolve Swift packages
+        working-directory: ios
+        run: |
+          xcodebuild -resolvePackageDependencies -project SakuVision.xcodeproj -scheme SakuVision \
+            -clonedSourcePackagesDirPath build/SourcePackages
+
+      - name: Build (unsigned)
+        working-directory: ios
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project SakuVision.xcodeproj \
+            -scheme SakuVision \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            -clonedSourcePackagesDirPath build/SourcePackages \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} \
+            2>&1 | tee build.log | grep -E "error:|warning: .*(MWDAT|SakuVision)|BUILD (SUCCEEDED|FAILED)|\*\*" || true
+          grep -q "BUILD SUCCEEDED" build.log
+
+      - name: Show compile errors
+        if: failure()
+        working-directory: ios
+        run: grep -n -B2 -A6 "error:" build.log | head -300 || true
+
+      - name: Package IPA
+        run: |
+          APP=ios/build/Build/Products/Release-iphoneos/SakuVision.app
+          test -d "$APP"
+          echo "Frameworks:"; ls -la "$APP/Frameworks" || true
+          # Signature sidecar files from the xcframeworks are not needed inside the app (issue #154 note).
+          find "$APP" -name "*.signature" -print
+          # Ad-hoc sign so the bundle is well-formed; the server re-signs it with the real (free) identity.
+          for f in "$APP"/Frameworks/*.framework; do codesign --force --sign - --timestamp=none "$f"; done
+          codesign --force --sign - --timestamp=none "$APP"
+          rm -rf Payload && mkdir Payload && cp -R "$APP" Payload/
+          zip -qry SakuVision.ipa Payload
+          ls -la SakuVision.ipa
+          shasum -a 256 SakuVision.ipa | tee SakuVision.ipa.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SakuVision-${{ github.run_number }}
+          path: |
+            SakuVision.ipa
+            SakuVision.ipa.sha256
+            ios/build.log
+          retention-days: 14
+
+      - name: Publish as the "latest" release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest SakuVision.ipa SakuVision.ipa.sha256 \
+            --title "SakuVision build ${{ github.run_number }}" \
+            --notes "Unsigned build from ${{ github.sha }}. Signed and installed by the SakuVision server." \
+            --target "${{ github.sha }}"

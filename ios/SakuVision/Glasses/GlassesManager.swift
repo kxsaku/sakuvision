@@ -1,0 +1,438 @@
+import Foundation
+import Combine
+import MWDATCamera
+import MWDATCore
+import MWDATInputs
+import UIKit
+
+/// Everything that talks to the Meta glasses through the Device Access Toolkit (DAT 1.1.1):
+/// registration with Meta AI, a long-lived DeviceSession, Inputs (tap / capture button
+/// as push-to-talk), and an on-demand camera stream whose newest frame is turned into JPEG.
+///
+/// Every DAT symbol used here is listed with its interface location in ios/API_NOTES.md.
+@MainActor
+final class GlassesManager: ObservableObject {
+  enum Trigger: String { case tap, captureButton, actionButton }
+
+  @Published private(set) var registration: RegistrationState
+  @Published private(set) var deviceAvailable = false
+  @Published private(set) var deviceName = ""
+  @Published private(set) var sessionState: DeviceSessionState = .idle
+  @Published private(set) var streamState: StreamState = .stopped
+  @Published private(set) var inputsActive = false
+  @Published private(set) var battery: Int?
+  @Published private(set) var thermal: ThermalLevel = .unknown
+  @Published private(set) var donned: Bool?
+  @Published private(set) var cameraPermission: PermissionStatus?
+  @Published private(set) var needsGlassesUpdate = false
+  @Published private(set) var lastError: String?
+
+  /// Push-to-talk from the glasses.
+  var onTrigger: ((Trigger) -> Void)?
+  /// Anything worth reporting to the server changed.
+  var onStateChange: (() -> Void)?
+
+  /// Camera stream settings: medium (504x896) at 7 fps over Bluetooth Classic is the
+  /// combination one user ran for 10 min without errors (issue #376).
+  var streamResolution: StreamingResolution = .medium
+  var streamFrameRate: UInt = 7
+
+  let decoder = FrameDecoder()
+
+  private let wearables: any WearablesInterface = Wearables.shared
+  private let selector: AutoDeviceSelector
+  private var session: DeviceSession?
+  private var camera: MWDATCamera.Camera?
+  private var inputs: Inputs?
+  private var inputsTask: Task<Void, Never>?
+  private var watchTasks: [Task<Void, Never>] = []
+  private let sessionBag = ListenerTokenBag()
+  private let streamBag = ListenerTokenBag()
+  private let inputsBag = ListenerTokenBag()
+  private let deviceBag = ListenerTokenBag()
+  private var watchedDeviceID: DeviceIdentifier?
+  private var sessionRetryWork: DispatchWorkItem?
+  private var cameraIdleWork: DispatchWorkItem?
+  private var lastTriggerAt = Date.distantPast
+
+  init() {
+    registration = Wearables.shared.registrationState
+    selector = AutoDeviceSelector(wearables: Wearables.shared)
+  }
+
+  // MARK: - Lifecycle
+
+  func start() {
+    guard watchTasks.isEmpty else { return }
+    watchTasks.append(
+      Task { [weak self] in
+        guard let stream = self?.wearables.registrationStateStream() else { return }
+        for await state in stream {
+          guard let self else { return }
+          self.registration = state
+          self.onStateChange?()
+          self.evaluate()
+        }
+      })
+    watchTasks.append(
+      Task { [weak self] in
+        guard let stream = self?.selector.activeDeviceStream() else { return }
+        for await id in stream {
+          guard let self else { return }
+          self.deviceAvailable = id != nil
+          self.watchDevice(id)
+          self.onStateChange?()
+          self.evaluate()
+        }
+      })
+    evaluate()
+  }
+
+  /// Start a session whenever we are registered and a device is around.
+  private func evaluate() {
+    guard registration == .registered, deviceAvailable else { return }
+    if cameraPermission == nil { Task { await refreshCameraPermission() } }
+    if session == nil { startSession() }
+  }
+
+  // MARK: - Registration and permissions
+
+  func register() async {
+    guard registration != .registering else { return }
+    do {
+      try await wearables.startRegistration()
+    } catch {
+      if let e = error as? RegistrationError, e == .alreadyRegistered { return }  // already done = success
+      lastError = "Registration: \(error.localizedDescription)"
+    }
+  }
+
+  func unregister() async {
+    do { try await wearables.startUnregistration() } catch {
+      lastError = "Unregister: \(error.localizedDescription)"
+    }
+  }
+
+  /// Callback from the Meta AI app after registration / permission prompts.
+  func handle(url: URL) {
+    guard let c = URLComponents(url: url, resolvingAgainstBaseURL: false),
+      c.queryItems?.contains(where: { $0.name == "metaWearablesAction" }) == true
+    else { return }
+    Task {
+      do { _ = try await wearables.handleUrl(url) } catch {
+        lastError = "Meta AI callback: \(error.localizedDescription)"
+      }
+      await refreshCameraPermission()
+    }
+  }
+
+  func refreshCameraPermission() async {
+    guard registration == .registered else { return }
+    do {
+      cameraPermission = try await wearables.checkPermissionStatus(.camera)
+    } catch {
+      // No device connected yet etc. Try again on the next evaluate().
+      cameraPermission = nil
+    }
+    onStateChange?()
+  }
+
+  /// Opens the Meta AI app to grant camera access (one time).
+  func requestCameraPermission() async {
+    do {
+      cameraPermission = try await wearables.requestPermission(.camera)
+    } catch {
+      lastError = "Camera permission: \(error.localizedDescription)"
+    }
+    onStateChange?()
+  }
+
+  func openGlassesUpdate() async {
+    do { try await wearables.openFirmwareUpdate() } catch { lastError = error.localizedDescription }
+  }
+
+  // MARK: - Device state
+
+  private func watchDevice(_ id: DeviceIdentifier?) {
+    guard id != watchedDeviceID else { return }
+    watchedDeviceID = id
+    deviceBag.clear()
+    guard let id, let device = wearables.deviceForIdentifier(id) else {
+      deviceName = ""
+      battery = nil
+      donned = nil
+      return
+    }
+    deviceName = device.nameOrId()
+    battery = device.batteryLevel
+    thermal = device.thermalLevel
+    donned = device.donState == .unknown ? nil : device.donState == .donned
+    needsGlassesUpdate = device.compatibility() == .deviceUpdateRequired
+    device.addDeviceStateListener { [weak self] state in
+      Task { @MainActor in self?.deviceStateChanged(state) }
+    }.store(in: deviceBag)
+  }
+
+  private func deviceStateChanged(_ state: DeviceState) {
+    battery = state.batteryLevel
+    thermal = state.thermalLevel
+    needsGlassesUpdate = state.compatibility == .deviceUpdateRequired
+    let wasDonned = donned
+    donned = state.donState == .unknown ? nil : state.donState == .donned
+    // Known DAT bug: inputs stop after the glasses are taken off and put back on.
+    if wasDonned == false, donned == true { reattachInputs() }
+    onStateChange?()
+  }
+
+  // MARK: - Session
+
+  private func startSession() {
+    sessionRetryWork?.cancel()
+    do {
+      let s = try wearables.createSession(deviceSelector: selector)
+      session = s
+      observe(session: s)  // subscribe before start() so no transition is missed
+      sessionState = .starting
+      try s.start()
+    } catch {
+      sessionError(error)
+      cleanupSession()
+      scheduleSessionRetry()
+    }
+  }
+
+  private func observe(session s: DeviceSession) {
+    let sid = ObjectIdentifier(s)
+    s.statePublisher.listen { [weak self] state in
+      Task { @MainActor in self?.sessionStateChanged(state, sid: sid) }
+    }.store(in: sessionBag)
+    s.errorPublisher.listen { [weak self] error in
+      Task { @MainActor in self?.sessionError(error) }
+    }.store(in: sessionBag)
+  }
+
+  private func sessionStateChanged(_ state: DeviceSessionState, sid: ObjectIdentifier) {
+    guard let s = session, ObjectIdentifier(s) == sid else { return }
+    sessionState = state
+    switch state {
+    case .started:
+      lastError = nil
+      addInputs()
+    case .paused:
+      // A single tap on the glasses pauses the session (reserved by the glasses).
+      // Resume so push-to-talk keeps working.
+      Task { @MainActor [weak self] in
+        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        guard let self, let s = self.session, s.state == .paused else { return }
+        s.resume()
+      }
+    case .stopped:
+      cleanupSession()
+      scheduleSessionRetry()
+    default:
+      break
+    }
+    onStateChange?()
+  }
+
+  private func sessionError(_ error: Error) {
+    if let e = error as? DeviceSessionError {
+      switch e {
+      case .datAppOnTheGlassesUpdateRequired, .insufficientSDKVersion:
+        needsGlassesUpdate = true
+      case .notRegistered:
+        // Developer Mode switched off (e.g. after a firmware update) or app unregistered.
+        lastError = "Glasses say this app is not registered. Turn Developer Mode back on in Meta AI."
+        onStateChange?()
+        return
+      default:
+        break
+      }
+    }
+    lastError = "Glasses: \(error.localizedDescription)"
+    onStateChange?()
+  }
+
+  private func cleanupSession() {
+    inputsTask?.cancel()
+    inputsTask = nil
+    inputsBag.clear()
+    inputs = nil
+    inputsActive = false
+    streamBag.clear()
+    camera = nil
+    streamState = .stopped
+    decoder.reset()
+    sessionBag.clear()
+    session = nil
+  }
+
+  private func scheduleSessionRetry() {
+    sessionRetryWork?.cancel()
+    // Meta advises >= 2 s between session restarts (issue #231).
+    let work = DispatchWorkItem { [weak self] in
+      Task { @MainActor in
+        guard let self, self.session == nil else { return }
+        self.evaluate()
+        if self.session == nil, self.registration == .registered { self.scheduleSessionRetry() }
+      }
+    }
+    sessionRetryWork = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: work)
+  }
+
+  // MARK: - Inputs (push-to-talk)
+
+  private func addInputs() {
+    guard let s = session, s.state == .started, inputs == nil else { return }
+    do {
+      guard let i = try s.addInputs(configuration: InputsConfiguration()) else { return }
+      inputs = i
+      i.statePublisher.listen { [weak self] state in
+        Task { @MainActor in
+          self?.inputsActive = state == .active
+          self?.onStateChange?()
+        }
+      }.store(in: inputsBag)
+      i.errorPublisher.listen { [weak self] error in
+        Task { @MainActor in self?.lastError = "Glasses buttons: \(error.localizedDescription)" }
+      }.store(in: inputsBag)
+      let events = i.events
+      inputsTask = Task { [weak self] in
+        for await event in events {
+          self?.handle(event)
+        }
+      }
+    } catch {
+      // Inputs is experimental; without it the app still works with the wake word,
+      // the in-app button, or a headset tap.
+      lastError = "Glasses buttons unavailable: \(error.localizedDescription)"
+    }
+  }
+
+  private func reattachInputs() {
+    guard let s = session, s.state == .started else { return }
+    inputsTask?.cancel()
+    inputsTask = nil
+    inputsBag.clear()
+    inputs = nil
+    inputsActive = false
+    try? s.removeInputs()
+    Task { @MainActor [weak self] in
+      try? await Task.sleep(nanoseconds: 500_000_000)
+      self?.addInputs()
+    }
+  }
+
+  private func handle(_ event: InputEvent) {
+    let trigger: Trigger?
+    switch event {
+    case .select(let source, _):
+      // A double tap on the touchpad arrives as select(captouch) (issue #312).
+      trigger = source == .captouch ? .tap : nil
+    case .capture(let press, _, _):
+      trigger = press == .shortPress || press == .doublePress ? .captureButton : nil
+    case .button(let type, _, _):
+      trigger = type == .action ? .actionButton : nil
+    default:
+      trigger = nil
+    }
+    guard let trigger else { return }
+    // One physical gesture can produce two events; debounce.
+    guard Date().timeIntervalSince(lastTriggerAt) > 0.4 else { return }
+    lastTriggerAt = Date()
+    onTrigger?(trigger)
+  }
+
+  // MARK: - Camera
+
+  /// True if a camera stream is (or can be) running.
+  var cameraUsable: Bool { session?.state == .started && cameraPermission == .granted }
+
+  /// Start the stream if needed (cheap if it is already running).
+  func warmCamera() {
+    cameraIdleWork?.cancel()
+    guard camera == nil, let s = session, s.state == .started, cameraPermission == .granted else { return }
+    let config = StreamConfiguration(videoCodec: .hvc1, resolution: streamResolution, frameRate: streamFrameRate)
+    do {
+      guard let cam = try s.addCamera(config: config) else { return }
+      camera = cam
+      let stream = cam.stream
+      let decoder = self.decoder
+      stream.statePublisher.listen { [weak self] state in
+        Task { @MainActor in self?.streamStateChanged(state) }
+      }.store(in: streamBag)
+      stream.videoFramePublisher.listen { frame in
+        decoder.decode(frame.sampleBuffer)  // off the main actor, every frame (HEVC needs them all)
+      }.store(in: streamBag)
+      stream.errorPublisher.listen { [weak self] error in
+        Task { @MainActor in self?.lastError = "Camera: \(error.localizedDescription)" }
+      }.store(in: streamBag)
+      streamState = .starting
+      stream.start()
+    } catch {
+      lastError = "Camera: \(error.localizedDescription)"
+    }
+  }
+
+  /// Newest frame as JPEG. Waits up to `timeout` for a frame newer than `notBefore`.
+  func captureFrame(timeout: Double = 2.5) async -> (Data, Int, Int)? {
+    let asked = Date()
+    warmCamera()
+    // A frame from the last half second is "now" for a question about what you see.
+    let freshness = asked.addingTimeInterval(-0.5)
+    let deadline = asked.addingTimeInterval(timeout)
+    while Date() < deadline {
+      if decoder.latestAt >= freshness, let jpeg = decoder.latestJPEG() { return jpeg }
+      if camera == nil && !cameraUsable { return nil }
+      try? await Task.sleep(nanoseconds: 50_000_000)
+    }
+    return nil
+  }
+
+  /// Stop the camera after `seconds` of no use (camera LED + glasses battery).
+  func scheduleCameraStop(after seconds: Double) {
+    cameraIdleWork?.cancel()
+    let work = DispatchWorkItem { [weak self] in
+      Task { @MainActor in self?.stopCamera() }
+    }
+    cameraIdleWork = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
+  }
+
+  func stopCamera() {
+    cameraIdleWork?.cancel()
+    guard let cam = camera else { return }
+    streamState = .stopping
+    cam.stop()  // cascades to the stream; .stopped clears the rest
+  }
+
+  private func streamStateChanged(_ state: StreamState) {
+    streamState = state
+    if state == .stopped {
+      streamBag.clear()
+      camera?.stop()
+      camera = nil
+      decoder.reset()
+    }
+    onStateChange?()
+  }
+
+  // MARK: - Telemetry
+
+  func snapshot() -> [String: Any] {
+    [
+      "connected": deviceAvailable,
+      "registered": registration == .registered,
+      "battery": battery.map { $0 as Any } ?? NSNull(),
+      "streaming": streamState == .streaming,
+      "thermal": String(describing: thermal),
+      "session": sessionState.description,
+      "inputs": inputsActive,
+      "donned": donned.map { $0 as Any } ?? NSNull(),
+      "cameraPermission": cameraPermission.map { $0 == .granted ? "granted" : "denied" } ?? "unknown",
+      "needsUpdate": needsGlassesUpdate,
+      "error": lastError ?? NSNull(),
+    ]
+  }
+}
