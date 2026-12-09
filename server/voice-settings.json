@@ -1,0 +1,19 @@
+{
+  "permissions": {
+    "deny": [
+      "Bash(rm -rf *)",
+      "Bash(sudo rm *)",
+      "Bash(shutdown *)",
+      "Bash(reboot *)",
+      "Bash(sudo reboot *)",
+      "Bash(sudo shutdown *)",
+      "Bash(docker rm *)",
+      "Bash(docker system prune *)",
+      "Bash(docker volume rm *)",
+      "Bash(git push --force *)",
+      "Bash(git reset --hard *)",
+      "Bash(mkfs *)",
+      "Bash(dd *)"
+    ]
+  }
+}

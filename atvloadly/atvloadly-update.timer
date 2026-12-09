@@ -1,0 +1,10 @@
+[Unit]
+Description=Nightly atvloadly update check (02:15)
+
+[Timer]
+OnCalendar=*-*-* 02:15:00
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

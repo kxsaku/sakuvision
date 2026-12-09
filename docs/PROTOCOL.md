@@ -1,0 +1,41 @@
+# SakuVision wire protocol (v1)
+
+One WebSocket between the iPhone app and the server on docker-host.
+
+- URL: `ws://<host>:18790/ws` — host is docker-host's Tailscale IP `100.77.187.77`
+  (or MagicDNS `docker-host`). The server binds to the Tailscale IP and localhost only.
+- Auth: header `Authorization: Bearer <token>` (preferred) or `?token=<token>`.
+  Token is 64 hex chars, entered once in the app's Settings (or scanned as a QR).
+- All frames are JSON text messages. Every message has `"t"` (type).
+- Health (no auth, no secrets): `GET /health` → `{"ok":true,...}`.
+
+## Client → server
+
+| t | fields | meaning |
+|---|---|---|
+| `hello` | `app` (version), `build`, `device`, `profileExpires` (ISO-8601 or null) | first message after connect |
+| `frame` | `jpeg` (base64), `src` (`glasses`/`phone`), `w`, `h` | newest camera frame. Server keeps only the latest one, in memory. Send at wake time (and while listening, at most 1/s). |
+| `ask` | `id` (uuid), `text`, `useFrame` (bool) | a finished utterance. If `useFrame` and the latest frame is < 15 s old, it is attached as an image. |
+| `cancel` | `id` | user barged in / tapped stop. Server interrupts the running answer. |
+| `state` | `glasses` {`connected`,`registered`,`battery`,`streaming`,`thermal`}, `app` {`listening`,`mode`} | telemetry, send on change and every 60 s. Used for alerts. |
+| `ping` | — | keepalive every 20 s. |
+
+## Server → client
+
+| t | fields | meaning |
+|---|---|---|
+| `ready` | `session`, `model` | handshake reply. |
+| `say` | `id`, `seq`, `text` | one sentence, plain text, ready for TTS. Speak in `seq` order as they arrive (stream, don't wait for `done`). |
+| `delta` | `id`, `text` | raw streamed text, for the on-screen transcript only. |
+| `working` | `id`, `what` | Claude started a tool (e.g. "Checking Plex"). App may show a spinner / soft earcon. |
+| `done` | `id`, `text` (full answer), `ms` (server time ask→done), `firstMs` (ask→first `say`) | answer finished. |
+| `error` | `id` (may be null), `text` | speakable error ("I hit the usage limit, it resets at 3 PM"). |
+| `pong` | — | keepalive reply. |
+
+## Rules
+- One answer at a time. A new `ask` while one is running = implicit `cancel` of the old one.
+- `say` text never contains markdown, emoji, URLs or code; the server strips them.
+- If the socket drops, the app reconnects forever with backoff (1, 2, 4 … max 15 s) and on
+  network change / app foreground. Never give up.
+- The app must never wait forever for an answer: if no `say`/`working` within 20 s of `ask`,
+  it speaks "No answer from the server" and returns to idle.

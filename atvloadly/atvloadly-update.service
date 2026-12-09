@@ -1,0 +1,8 @@
+[Unit]
+Description=Pull the newest atvloadly image and recreate the container if it changed (Apple sign-in fixes ship as releases)
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/saku/sakuvision/atvloadly
+ExecStart=/usr/bin/docker compose pull -q
+ExecStart=/usr/bin/docker compose up -d

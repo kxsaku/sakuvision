@@ -1,0 +1,16 @@
+[Unit]
+Description=SakuVision - Meta glasses <-> Claude voice bridge (port 18790, Tailscale only)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/saku/sakuvision/server
+ExecStart=/usr/bin/python3 /home/saku/sakuvision/server/sakuvision_server.py
+Environment=PATH=/home/saku/.local/bin:/home/saku/bin:/usr/local/bin:/usr/bin:/bin
+Restart=always
+RestartSec=5
+KillMode=control-group
+MemoryMax=1500M
+
+[Install]
+WantedBy=default.target

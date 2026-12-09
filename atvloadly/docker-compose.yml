@@ -1,0 +1,18 @@
+# atvloadly: keeps the free-Apple-ID-signed SakuVision app renewed on the iPhone.
+# No authentication in the app itself -> published on localhost only.
+services:
+  atvloadly:
+    container_name: atvloadly
+    hostname: atvloadly
+    image: bitxeno/atvloadly:latest
+    security_opt:
+      - seccomp:unconfined
+    volumes:
+      - /home/saku/.atvloadly-data:/data
+      - /var/run/dbus:/var/run/dbus
+      - /var/run/avahi-daemon:/var/run/avahi-daemon
+    ports:
+      - 127.0.0.1:5533:80/tcp
+    ulimits:
+      core: 0
+    restart: unless-stopped

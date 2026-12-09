@@ -1,0 +1,5 @@
+[Unit]
+Description=SakuVision + atvloadly health check (alerts #logs on change)
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /home/saku/sakuvision/server/watchdog.py
