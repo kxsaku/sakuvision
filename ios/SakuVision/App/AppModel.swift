@@ -44,6 +44,14 @@ final class AppModel: ObservableObject {
     let id = UUID()
     let fromUser: Bool
     var text: String
+    /// Pictures Claude looked at for this question (shown under it; tap to view).
+    var images: [SeenImage] = []
+  }
+
+  struct SeenImage: Identifiable, Equatable {
+    let id = UUID()
+    let data: Data
+    let label: String
   }
 
   @Published var settings: AppSettings {
@@ -71,6 +79,7 @@ final class AppModel: ObservableObject {
   let phoneCamera = PhoneCamera()
   let listener = SpeechListener()
   let speaker = Speaker()
+  let live = LiveFeed()
 
   /// Accepting an utterance without a wake word until this time.
   private var armedUntil = Date.distantPast
@@ -142,6 +151,21 @@ final class AppModel: ObservableObject {
     }
   }
 
+  /// Live view of the glasses camera on the phone screen (nothing is sent anywhere).
+  func setLiveView(_ on: Bool) {
+    guard live.on != on else { return }
+    trace("live view \(on ? "on" : "off")")
+    if on {
+      glasses.holdCamera = true
+      glasses.warmCamera()
+      live.start { [weak self] in self?.glasses.decoder.latestImage(maxSide: 900) }
+    } else {
+      live.stop()
+      glasses.holdCamera = false
+      if phase == .idle { glasses.scheduleCameraStop(after: 3) }
+    }
+  }
+
   func setCameraSource(_ src: String) {
     guard (settings.cameraSource ?? "glasses") != src else { return }
     trace("camera source -> \(src)")
@@ -200,6 +224,7 @@ final class AppModel: ObservableObject {
       applyCameraSource()
     } else {
       // iOS pauses the iPhone camera and the glasses video stream anyway.
+      if live.on { setLiveView(false) }
       if phoneCamera.running { phoneCamera.stop() }
       glasses.stopCamera()
     }
@@ -579,6 +604,19 @@ final class AppModel: ObservableObject {
         }
         if !modes.contains(where: { $0.id == settings.mode }) && !modes.isEmpty { settings.expertMode = nil }
       }
+    case "image":
+      // A picture Claude looked at: attach it to the question it is answering.
+      guard let b64 = m["jpeg"] as? String, let data = Data(base64Encoded: b64) else { return }
+      let src = (m["src"] as? String) ?? "glasses"
+      let label = ["glasses": "Glasses video frame", "photo": "Glasses photo",
+                   "phone": "iPhone camera frame", "phone-photo": "iPhone photo"][src] ?? src
+      let seen = SeenImage(data: data, label: label)
+      if let i = transcript.lastIndex(where: { $0.fromUser }) {
+        transcript[i].images.append(seen)
+      } else {
+        transcript.append(Line(fromUser: true, text: "", images: [seen]))
+      }
+      trace("picture Claude looked at shown in app (\(label), \(data.count) bytes)")
     case "takePhoto":
       // Claude decided it needs a sharp picture (fine print etc.).
       trace("Claude asked for a photo")

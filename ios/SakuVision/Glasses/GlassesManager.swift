@@ -62,6 +62,8 @@ final class GlassesManager: ObservableObject {
   private var sessionRetryWork: DispatchWorkItem?
   private var cameraIdleWork: DispatchWorkItem?
   private var lastTriggerAt = Date.distantPast
+  /// Live view on screen: keep the camera running (no idle stop).
+  var holdCamera = false
 
   init() {
     registration = Wearables.shared.registrationState
@@ -484,7 +486,10 @@ final class GlassesManager: ObservableObject {
   func scheduleCameraStop(after seconds: Double) {
     cameraIdleWork?.cancel()
     let work = DispatchWorkItem { [weak self] in
-      Task { @MainActor in self?.stopCamera() }
+      Task { @MainActor in
+        guard let self, !self.holdCamera else { return }
+        self.stopCamera()
+      }
     }
     cameraIdleWork = work
     DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)

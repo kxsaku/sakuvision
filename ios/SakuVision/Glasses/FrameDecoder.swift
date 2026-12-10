@@ -158,8 +158,8 @@ final class FrameDecoder: @unchecked Sendable {
     }
   }
 
-  /// JPEG of the newest frame, longest side scaled to `maxSide`.
-  func latestJPEG(maxSide: CGFloat = 720, quality: CGFloat = 0.7) -> (Data, Int, Int)? {
+  /// The newest frame as an image, longest side scaled to `maxSide` (live view + JPEG).
+  func latestImage(maxSide: CGFloat = 720) -> CGImage? {
     guard let buffer = lock.withLockUnchecked({ $0.latest }) else { return nil }
     var image = CIImage(cvPixelBuffer: buffer)
     let w = image.extent.width
@@ -168,7 +168,12 @@ final class FrameDecoder: @unchecked Sendable {
     if scale < 1 {
       image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
     }
-    guard let cg = ciContext.createCGImage(image, from: image.extent) else { return nil }
+    return ciContext.createCGImage(image, from: image.extent)
+  }
+
+  /// JPEG of the newest frame, longest side scaled to `maxSide`.
+  func latestJPEG(maxSide: CGFloat = 720, quality: CGFloat = 0.7) -> (Data, Int, Int)? {
+    guard let cg = latestImage(maxSide: maxSide) else { return nil }
     let ui = UIImage(cgImage: cg)
     guard let data = ui.jpegData(compressionQuality: quality) else { return nil }
     return (data, cg.width, cg.height)

@@ -8,6 +8,7 @@ struct ContentView: View {
   @EnvironmentObject var listener: SpeechListener
   @EnvironmentObject var phoneCam: PhoneCamera
   @State private var showSettings = false
+  @State private var viewing: AppModel.SeenImage?
 
   var body: some View {
     NavigationStack {
@@ -27,6 +28,7 @@ struct ContentView: View {
             .font(.callout.weight(.medium))
         }
       }
+      .fullScreenCover(item: $viewing) { img in ImageViewer(image: img) }
       .sheet(isPresented: $showSettings) {
         SettingsView().environmentObject(model).environmentObject(glasses)
       }
@@ -147,6 +149,9 @@ struct ContentView: View {
             }
           }
       }
+      if !model.settings.usesPhoneCamera {
+        LiveSection(live: model.live, glassesReady: glasses.cameraUsable) { model.setLiveView($0) }
+      }
       if let quick = model.currentMode?.quick, !quick.isEmpty {
         ScrollView(.horizontal, showsIndicators: false) {
           HStack(spacing: 8) {
@@ -179,10 +184,20 @@ struct ContentView: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
                 .textCase(.uppercase)
-              Text(line.text)
-                .font(.body)
-                .foregroundStyle(line.fromUser ? Color.white.opacity(0.75) : Color.white)
-                .textSelection(.enabled)
+              if !line.text.isEmpty {
+                Text(line.text)
+                  .font(.body)
+                  .foregroundStyle(line.fromUser ? Color.white.opacity(0.75) : Color.white)
+                  .textSelection(.enabled)
+              }
+              if !line.images.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                  HStack(spacing: 10) {
+                    ForEach(line.images) { img in SeenThumb(image: img) { viewing = img } }
+                  }
+                }
+                .padding(.top, 4)
+              }
             }
             .id(line.id)
           }
@@ -265,6 +280,29 @@ struct StatusRow: View {
         .foregroundStyle(.white)
         .lineLimit(2)
       Spacer(minLength: 0)
+    }
+  }
+}
+
+/// "Live view" button, or the live panel while it is open.
+private struct LiveSection: View {
+  @ObservedObject var live: LiveFeed
+  let glassesReady: Bool
+  var set: (Bool) -> Void
+
+  var body: some View {
+    if live.on {
+      LivePanel(live: live) { set(false) }
+    } else {
+      Button { set(true) } label: {
+        Text("Live view from glasses")
+          .font(.footnote.weight(.medium))
+          .padding(.horizontal, 12).padding(.vertical, 7)
+          .background(Capsule().strokeBorder(Color.white.opacity(0.18)))
+      }
+      .buttonStyle(.plain)
+      .foregroundStyle(glassesReady ? .white : .secondary)
+      .disabled(!glassesReady)
     }
   }
 }
