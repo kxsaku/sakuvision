@@ -37,7 +37,11 @@ final class SpeechListener: ObservableObject {
   var onLog: ((String) -> Void)?
 
   private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
-  private let engine = AVAudioEngine()
+  /// Replaced with a fresh one after every route change (build 18): reusing the old engine
+  /// after the glasses switched HFP -> A2DP crashed the app (build 17, Dec 10) while
+  /// installing the tap with a stale format.
+  private var engine = AVAudioEngine()
+  private var configObserver: NSObjectProtocol?
   private var request: SFSpeechAudioBufferRecognitionRequest?
   private var task: SFSpeechRecognitionTask?
   private var shouldRun = false
@@ -50,6 +54,7 @@ final class SpeechListener: ObservableObject {
   /// Bumped per recognition task so late callbacks from an old task are dropped.
   private var taskGeneration = 0
   private var tapInstalled = false
+  private var formatRetries = 0
   /// The request the always-running microphone tap feeds (read on the audio thread).
   private let sink = RequestSink()
   /// The utterance's audio at 16 kHz for the turn model, and the "still making sound" check.
@@ -59,17 +64,31 @@ final class SpeechListener: ObservableObject {
   var maxWait: Double = 2.5
 
   init() {
+    observeEngine()
+  }
+
+  private func observeEngine() {
+    if let o = configObserver { NotificationCenter.default.removeObserver(o) }
+    let current = engine
     // iOS stops the engine itself when the hardware format changes (e.g. glasses connect).
-    NotificationCenter.default.addObserver(
-      forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
+    configObserver = NotificationCenter.default.addObserver(
+      forName: .AVAudioEngineConfigurationChange, object: current, queue: .main
     ) { [weak self] _ in
       Task { @MainActor in
         // Only when iOS actually stopped the engine; a running engine needs nothing.
-        guard let self, self.shouldRun, !self.engine.isRunning else { return }
+        guard let self, self.shouldRun, self.engine === current, !current.isRunning else { return }
         self.onLog?("audio engine stopped by iOS (configuration change): restarting microphone")
         self.routeChanged()
       }
     }
+  }
+
+  /// Throw the old engine away and make a new one (its input node then reads the current
+  /// hardware format instead of a cached one).
+  private func renewEngine() {
+    stopEngine()
+    engine = AVAudioEngine()
+    observeEngine()
   }
 
   func requestAuthorization() async -> Bool {
@@ -103,8 +122,8 @@ final class SpeechListener: ObservableObject {
   func routeChanged() {
     guard shouldRun else { return }
     end()
-    stopEngine()
-    scheduleRestart(after: 0.3)
+    renewEngine()
+    scheduleRestart(after: 0.5)
   }
 
   /// Start the microphone if it is not running. On failure a retry is scheduled.
@@ -113,11 +132,21 @@ final class SpeechListener: ObservableObject {
     AudioSessionController.shared.prepare()
     let input = engine.inputNode
     let format = input.outputFormat(forBus: 0)
-    guard format.channelCount > 0, format.sampleRate > 0 else {
-      // Happens mid route change; try again shortly.
-      scheduleRestart(after: 0.5)
+    let hw = input.inputFormat(forBus: 0)
+    let sessionRate = AVAudioSession.sharedInstance().sampleRate
+    // Installing a tap whose format doesn't match the hardware raises an exception that
+    // kills the app. Mid route change these disagree: wait for them to settle.
+    guard format.channelCount > 0, format.sampleRate > 0, hw.sampleRate > 0,
+      format.sampleRate == hw.sampleRate, format.channelCount == hw.channelCount
+    else {
+      formatRetries += 1
+      onLog?(String(format: "microphone format not settled (tap %.0f Hz, hw %.0f Hz, session %.0f Hz): retry",
+                    format.sampleRate, hw.sampleRate, sessionRate))
+      if formatRetries % 3 == 0 { renewEngine() }
+      scheduleRestart(after: 0.4)
       return false
     }
+    formatRetries = 0
     if tapInstalled { input.removeTap(onBus: 0) }
     let sink = self.sink
     let turnAudio = self.turnAudio

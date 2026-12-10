@@ -85,6 +85,7 @@ final class AppModel: ObservableObject {
   private var armedUntil = Date.distantPast
   /// The listening ping already played for the wake word in this utterance.
   private var wakeChimed = false
+  private var wakeChimeTask: Task<Void, Never>?
   private var currentAskID: String?
   private var askSentAt = Date()
   private var watchdog: DispatchWorkItem?
@@ -460,16 +461,27 @@ final class AppModel: ObservableObject {
     // server, which sends takePhoto / grabFrame (see serverMessage).
     // Wake-word mode: start the camera as soon as the wake word is heard.
     if settings.alwaysListening, phase == .idle, AppModel.stripWakeWord(text) != nil {
-      // Ping the moment the wake word is heard, even mid-sentence, so he knows it's listening.
-      if !wakeChimed {
-        wakeChimed = true
-        earcon()
+      // Ping once the wake word is really there: the recognizer's first guesses are biased to
+      // "Hey Claude" (contextual strings), so a guess must hold for a moment before the ping
+      // (build 17 pinged on nearly anything starting with "hey").
+      if !wakeChimed, wakeChimeTask == nil {
+        wakeChimeTask = Task { @MainActor [weak self] in
+          try? await Task.sleep(nanoseconds: 350_000_000)
+          guard let self, !Task.isCancelled else { return }
+          self.wakeChimeTask = nil
+          guard !self.wakeChimed, self.phase == .idle, AppModel.stripWakeWord(self.listener.partial) != nil
+          else { return }
+          self.wakeChimed = true
+          self.earcon()
+        }
       }
       if !frameSentForWake { sendFrameEarly() }
     }
   }
 
   private func utterance(_ raw: String) {
+    wakeChimeTask?.cancel()
+    wakeChimeTask = nil
     let chimed = wakeChimed
     wakeChimed = false
     var text = raw
@@ -530,6 +542,8 @@ final class AppModel: ObservableObject {
   static func stripWakeWord(_ text: String) -> String? {
     let lower = text.lowercased()
     for w in AppSettings.wakeWords where lower.hasPrefix(w) {
+      // whole words only ("claudette", "jarvis's" are not the wake word)
+      if let next = lower.dropFirst(w.count).first, next.isLetter || next == "'" || next == "\u{2019}" { continue }
       let rest = text.dropFirst(w.count)
       return rest.trimmingCharacters(in: CharacterSet(charactersIn: " ,.!?").union(.whitespaces))
     }
