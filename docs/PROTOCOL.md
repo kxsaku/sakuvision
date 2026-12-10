@@ -68,3 +68,7 @@ app log, connections; last 400 in memory) and accepts `{"t":"speak"|"ask","text"
 - Delete guard: PreToolUse hook `server/delete_guard.py` blocks deleting/destroying commands and MCP tools unless
   `GET /internal/confirm` says the current question is his yes (`is_yes`) to a previous answer that asked something.
 - Pronunciation: `server/pronounce.json` (+ git-ignored `pronounce.local.json`) rewrites words/units before TTS only.
+- Phonon expression (Dec 10 2026): no emotion/SSML/tags/cloning/CFG in ptts 0.8.4. Worker maps speed to the
+  `duration_delta` condition (no pitch shift), renders "..." as a hesitation pause and a dash as a short beat
+  (the library's normalizer would drop both). Server: "..." no longer ends a sentence; `[slow]`/`[fast]` at a
+  sentence start = pace for that sentence (stripped from display and speech).

@@ -99,7 +99,8 @@ def speakable(text: str) -> str:
 
 class Splitter:
     """Turns a stream of text deltas into speakable sentences as early as possible."""
-    END = re.compile(r"(?<=[.!?])[\"')\]]?\s+|\n+")
+    # "..." is a pause inside the sentence (the voice worker renders it), not a sentence end
+    END = re.compile(r"(?<=[.!?])(?<!\.\.\.)(?<!\u2026)[\"')\]]?\s+|\n+")
 
     def __init__(self) -> None:
         self.buf = ""
@@ -199,6 +200,11 @@ class Voice:
 voice = Voice()
 
 
+PACE = {"slow": 0.88, "fast": 1.12}
+PACE_TAG = re.compile(r"^\s*\[(slow|fast)\]\s*", re.I)
+PACE_ANY = re.compile(r"\s*\[(slow|fast)\]\s*", re.I)
+
+
 class Turn:
     def __init__(self, tid: str, sink, vo: dict | None = None) -> None:
         self.id = tid
@@ -224,6 +230,14 @@ class Turn:
         for s in sentences:
             if self.cancelled:
                 return
+            # pace cue at the start of a sentence: [slow] / [fast] (never shown or spoken)
+            pace = 1.0
+            m = PACE_TAG.match(s)
+            if m:
+                pace = PACE[m.group(1).lower()]
+            s = PACE_TAG.sub("", PACE_ANY.sub("", s)).strip() if PACE_ANY.search(s) else s
+            if not s:
+                continue
             if self.first_ms is None:
                 self.first_ms = int((time.monotonic() - self.t0) * 1000)
             seq = self.seq
@@ -233,22 +247,22 @@ class Turn:
                 continue
             # Synthesize every sentence as soon as it exists (in parallel with Claude still
             # writing), but deliver strictly in order: each send waits for the previous one.
-            audio = asyncio.create_task(self._synth(s))
+            audio = asyncio.create_task(self._synth(s, pace))
             self.last_send = asyncio.create_task(self._deliver(self.last_send, seq, s, audio))
 
-    async def _synth(self, text: str) -> bytes | None:
+    async def _synth(self, text: str, pace: float = 1.0) -> bytes | None:
         async with self.synth_slots:
             if self.cancelled:
                 return None
             vo = self.vo or {}
             t0 = time.monotonic()
             text = pronounce(text)
-            b = await voice.synth(vo["engine"], vo.get("voice", ""), text, float(vo.get("speed") or 1.0),
+            speed = float(vo.get("speed") or 1.0) * pace
+            b = await voice.synth(vo["engine"], vo.get("voice", ""), text, speed,
                                   VOICE_SLOW_TIMEOUT if vo["engine"] in VOICE_SLOW else VOICE_SAY_TIMEOUT)
             if b is None and not self.cancelled and time.monotonic() - t0 < 3:
                 # a quick failure (not a timeout) gets one retry before the iPhone voice
-                b = await voice.synth(vo["engine"], vo.get("voice", ""), text, float(vo.get("speed") or 1.0),
-                                      VOICE_SAY_TIMEOUT)
+                b = await voice.synth(vo["engine"], vo.get("voice", ""), text, speed, VOICE_SAY_TIMEOUT)
             return b
 
     async def _deliver(self, prev: asyncio.Task | None, seq: int, text: str, audio: asyncio.Task) -> None:
