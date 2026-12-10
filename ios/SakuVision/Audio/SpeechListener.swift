@@ -43,6 +43,8 @@ final class SpeechListener: ObservableObject {
   private var recycleWork: DispatchWorkItem?
   private var restartWork: DispatchWorkItem?
   private var heardSomething = false
+  /// The one extra wait after unfinished words was used for this utterance.
+  private var extendedPause = false
   /// Bumped per recognition task so late callbacks from an old task are dropped.
   private var taskGeneration = 0
   private var tapInstalled = false
@@ -152,6 +154,9 @@ final class SpeechListener: ObservableObject {
     req.shouldReportPartialResults = true
     req.addsPunctuation = true
     req.taskHint = .dictation
+    // Names the recognizer got wrong on Dec 10 ("Cohen Claude code" for "the Claude Code").
+    req.contextualStrings = ["Claude", "Claude Code", "Hey Claude", "SakuVision", "SakuApps", "Jarvis",
+                             "Plex", "Kokoro", "Phonon", "Tailscale", "docker-host", "saku-server"]
     if recognizer.supportsOnDeviceRecognition {
       req.requiresOnDeviceRecognition = true
     }
@@ -163,6 +168,7 @@ final class SpeechListener: ObservableObject {
     taskGeneration += 1
     let gen = taskGeneration
     heardSomething = false
+    extendedPause = false
     partial = ""
     task = recognizer.recognitionTask(with: req) { [weak self] result, error in
       let text = result?.bestTranscription.formattedString
@@ -205,6 +211,7 @@ final class SpeechListener: ObservableObject {
       }
       partial = text
       onPartial?(text)
+      extendedPause = false   // new words: a later unfinished pause may wait again
       armSilenceTimer()
     }
     if isFinal {
@@ -223,10 +230,45 @@ final class SpeechListener: ObservableObject {
   private func armSilenceTimer() {
     silenceWork?.cancel()
     let work = DispatchWorkItem { [weak self] in
-      Task { @MainActor in self?.finishUtterance() }
+      Task { @MainActor in
+        guard let self else { return }
+        // A pause after an unfinished sentence ("Is", "Can you", "I think I'd prefer to") is him
+        // thinking, not done (Dec 10: those were sent as whole questions). Wait once more.
+        if !self.extendedPause, SpeechListener.looksUnfinished(self.partial) {
+          self.extendedPause = true
+          self.onLog?("pause after unfinished words, waiting longer: \"\(self.partial.suffix(40))\"")
+          let more = DispatchWorkItem { [weak self] in
+            Task { @MainActor in self?.finishUtterance() }
+          }
+          self.silenceWork = more
+          DispatchQueue.main.asyncAfter(deadline: .now() + 1.4, execute: more)
+          return
+        }
+        self.finishUtterance()
+      }
     }
     silenceWork = work
     DispatchQueue.main.asyncAfter(deadline: .now() + silenceSeconds, execute: work)
+  }
+
+  /// Sentence obviously not finished: a lone word, or it ends on a word that needs more after it.
+  static func looksUnfinished(_ text: String) -> Bool {
+    let words = text.lowercased()
+      .components(separatedBy: CharacterSet.letters.union(CharacterSet(charactersIn: "'\u{2019}")).inverted)
+      .filter { !$0.isEmpty }
+    guard let last = words.last else { return false }
+    if text.trimmingCharacters(in: .whitespaces).hasSuffix("?") || (text.hasSuffix(".") && words.count > 2) {
+      return false
+    }
+    if words.count == 1 && !["yes", "no", "yeah", "nope", "stop", "thanks", "okay", "ok", "cancel", "never"]
+      .contains(last) { return true }
+    let dangling: Set<String> = [
+      "to", "the", "a", "an", "and", "or", "but", "of", "for", "with", "from", "in", "on", "at", "is", "are",
+      "was", "can", "could", "would", "should", "will", "do", "does", "did", "my", "your", "if", "so",
+      "because", "about", "like", "i", "i'm", "it's", "what's", "how", "what", "where", "when", "why",
+      "who", "which", "that's", "um", "uh", "prefer", "want", "need", "think", "maybe", "then", "than",
+    ]
+    return dangling.contains(last)
   }
 
   private func finishUtterance() {

@@ -421,10 +421,8 @@ final class AppModel: ObservableObject {
 
   private func partialHeard(_ text: String) {
     bargeInIfNeeded(text)
-    // A sharp still photo only when he asks about what he sees; everything else uses video frames.
-    if phase == .listening, !photoInFlight, !photoUnused, AppModel.wantsPhoto(text) {
-      takePhoto("asked to look: \"\(text.suffix(40))\"")
-    }
+    // No photos from words any more (build 15): Claude decides from the conversation and asks the
+    // server, which sends takePhoto / grabFrame (see serverMessage).
     // Wake-word mode: start the camera as soon as the wake word is heard.
     if settings.alwaysListening, phase == .idle, !frameSentForWake, AppModel.stripWakeWord(text) != nil {
       sendFrameEarly()
@@ -512,8 +510,8 @@ final class AppModel: ObservableObject {
     trimTranscript()
     let useFrame = settings.useCamera
     trace("ask frameInFlight=\(frameInFlight) photoInFlight=\(photoInFlight) useFrame=\(useFrame): \"\(text.prefix(80))\"")
-    if useFrame, !photoInFlight, !photoUnused, forcePhoto || AppModel.wantsPhoto(text) {
-      takePhoto(forcePhoto ? "quick question" : "asked to look (final words)")
+    if useFrame, !photoInFlight, !photoUnused, forcePhoto {
+      takePhoto("quick question")
     }
     Task { @MainActor [weak self] in
       // Wait for the photo (up to 8 s: he asked to look, so a sharp picture is worth it)
@@ -580,6 +578,22 @@ final class AppModel: ObservableObject {
           return ExpertMode(id: mid, name: (d["name"] as? String) ?? mid, quick: (d["quick"] as? [String]) ?? [])
         }
         if !modes.contains(where: { $0.id == settings.mode }) && !modes.isEmpty { settings.expertMode = nil }
+      }
+    case "takePhoto":
+      // Claude decided it needs a sharp picture (fine print etc.).
+      trace("Claude asked for a photo")
+      takePhoto("Claude asked")
+    case "grabFrame":
+      // Claude wants to look and the server has no fresh frame.
+      trace("Claude asked for a frame")
+      Task { @MainActor in
+        let src = cameraLabel
+        guard let f = await cameraFrame() else {
+          trace("grabFrame: no frame")
+          return
+        }
+        server.send(["t": "frame", "jpeg": f.0.base64EncodedString(), "src": src, "w": f.1, "h": f.2])
+        trace("frame sent on request (\(src)) \(f.0.count) bytes")
       }
     case "announce":
       // A message typed on the PC dashboard: spoken right away, interrupting whatever is playing.
