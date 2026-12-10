@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SakuVision camera tool for the voice Claude (an MCP server on stdin/stdout).
+"""SakuVision tools for the voice Claude (an MCP server on stdin/stdout): look, switch_model.
 
 Claude gets no picture with a question. When the conversation shows Brandon wants it to
 look, it calls `look`, which fetches the newest picture the phone already uploaded to the
@@ -38,6 +38,21 @@ TOOL = {
             "sharp": {"type": "boolean", "description": "Take a full still photo (slower, shutter sound)."}
         },
     },
+    # Loaded up front, not through tool search (search cost an extra step on the first look).
+    "_meta": {"anthropic/alwaysLoad": True},
+}
+
+MODEL_TOOL = {
+    "name": "switch_model",
+    "description": (
+        "Switch which Claude model answers Brandon, in place: same conversation, same memory, no "
+        "restart. Use when he asks to switch/change/use a model ('switch to Sonnet', 'use Opus', "
+        "'use the fastest one' = haiku, 'the smartest' = opus). Pass an alias (opus, sonnet, haiku, "
+        "fable; each means the newest of that family) or a full model id. Call with no model to "
+        "report the current one. After switching, confirm in one short sentence."
+    ),
+    "inputSchema": {"type": "object", "properties": {"model": {"type": "string"}}},
+    "_meta": {"anthropic/alwaysLoad": True},
 }
 
 
@@ -58,6 +73,20 @@ def fetch(sharp: bool) -> dict:
         return {"content": [{"type": "text", "text": e.read().decode(errors="replace") or str(e)}], "isError": True}
     except Exception as e:  # server down, timeout
         return {"content": [{"type": "text", "text": f"Camera unavailable: {e}"}], "isError": True}
+
+
+def model_call(model: str) -> dict:
+    url = f"http://127.0.0.1:{PORT}/internal/model"
+    data = json.dumps({"model": model}).encode() if model else None
+    req = urllib.request.Request(url, data=data, method="POST" if model else "GET",
+                                 headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return {"content": [{"type": "text", "text": r.read().decode(errors="replace")}]}
+    except urllib.error.HTTPError as e:
+        return {"content": [{"type": "text", "text": e.read().decode(errors="replace") or str(e)}], "isError": True}
+    except Exception as e:
+        return {"content": [{"type": "text", "text": f"Model switch unavailable: {e}"}], "isError": True}
 
 
 def reply(mid, result=None, error=None) -> None:
@@ -87,13 +116,16 @@ def main() -> None:
             reply(mid, {"protocolVersion": ver, "capabilities": {"tools": {}},
                         "serverInfo": {"name": "sakuvision", "version": "1.0"}})
         elif method == "tools/list":
-            reply(mid, {"tools": [TOOL]})
+            reply(mid, {"tools": [TOOL, MODEL_TOOL]})
         elif method == "tools/call":
             p = m.get("params") or {}
-            if p.get("name") != "look":
-                reply(mid, error={"code": -32602, "message": "unknown tool"})
+            args = p.get("arguments") or {}
+            if p.get("name") == "look":
+                reply(mid, fetch(bool(args.get("sharp"))))
+            elif p.get("name") == "switch_model":
+                reply(mid, model_call(str(args.get("model") or "").strip()))
             else:
-                reply(mid, fetch(bool((p.get("arguments") or {}).get("sharp"))))
+                reply(mid, error={"code": -32602, "message": "unknown tool"})
         elif method == "ping":
             reply(mid, {})
         else:

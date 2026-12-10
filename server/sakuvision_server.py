@@ -6,7 +6,9 @@ but several are tolerated (e.g. a test client); answers go to the client that as
 
 Claude runs as ONE long-lived `claude -p --input-format stream-json` process, so the
 prompt cache stays warm and the conversation keeps its context. It is restarted with
---resume if it dies, and rotated to a fresh session nightly (when idle).
+--resume if it dies. It is ONE conversation for good (Brandon, Dec 10 2026: it should never
+start fresh); when the context gets large it is condensed (/compact) while idle, and memory
+(CLAUDE.md + memory files) carries everything that matters.
 """
 from __future__ import annotations
 
@@ -33,7 +35,10 @@ from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
 HERE = Path(__file__).resolve().parent
 STATE = Path(os.environ.get("SAKUVISION_STATE", Path.home() / ".sakuvision"))
 PORT = int(os.environ.get("SAKUVISION_PORT", "18790"))
-MODEL = os.environ.get("SAKUVISION_MODEL", "claude-sonnet-5-5")
+# Default = always the newest Opus (alias). Brandon switches by voice (switch_model tool);
+# the choice is kept in STATE/model.json.
+MODEL = os.environ.get("SAKUVISION_MODEL", "opus")
+MODEL_ALIASES = {"opus": "opus", "sonnet": "sonnet", "haiku": "haiku", "fable": "fable"}
 CLAUDE_BIN = os.environ.get("SAKUVISION_CLAUDE", "claude")
 CLAUDE_CWD = os.environ.get("SAKUVISION_CWD", str(Path.home()))
 FRAME_MAX_AGE = 15.0          # seconds a frame stays usable by the look tool
@@ -41,8 +46,8 @@ FRAME_MAX_AGE = 15.0          # seconds a frame stays usable by the look tool
 # conversation shows Brandon wants it to look (Dec 10 2026: "I didn't ask you to look at my camera").
 CAMERA_MCP = HERE / "camera_mcp.py"
 PHOTO_TIMEOUT = 9.0           # sharp=true: wait this long for the glasses still photo
-ROTATE_HOUR = 4               # local hour for nightly fresh session
-ROTATE_TOKENS = 600_000       # rotate early if the context gets this big
+COMPACT_TOKENS = 600_000      # condense the conversation (never restart it) past this, when idle
+COMPACT_IDLE_S = 300          # ...and only after this long with no question
 ALLOWED_NETS = [ipaddress.ip_network(n) for n in
                 ("127.0.0.0/8", "::1/128", "100.64.0.0/10", "fd7a:115c:a1e0::/48")]
 WEBHOOKS = Path.home() / ".config/saku-discord/webhooks.json"
@@ -237,6 +242,7 @@ class Turn:
                 return None
             vo = self.vo or {}
             t0 = time.monotonic()
+            text = pronounce(text)
             b = await voice.synth(vo["engine"], vo.get("voice", ""), text, float(vo.get("speed") or 1.0),
                                   VOICE_SLOW_TIMEOUT if vo["engine"] in VOICE_SLOW else VOICE_SAY_TIMEOUT)
             if b is None and not self.cancelled and time.monotonic() - t0 < 3:
@@ -277,6 +283,38 @@ class Worker:
         self.context_tokens = 0
         self.crashes: list[float] = []
         self.limit_until: str | None = None
+        self.model = self._load_model()
+        self.pending: dict[str, asyncio.Future] = {}   # control_request id -> response
+        self.last_ask = time.time()
+        # delete guard: the previous spoken answer, and the turn whose question is his "yes" to it
+        self.prev_answer = ""
+        self.confirm_tid: str | None = None
+
+    @staticmethod
+    def _load_model() -> str:
+        try:
+            return json.loads((STATE / "model.json").read_text())["model"] or MODEL
+        except Exception:
+            return MODEL
+
+    async def set_model(self, model: str) -> str:
+        """Switch model in place (same conversation). Returns the resolved model id."""
+        self.model = model
+        (STATE / "model.json").write_text(json.dumps({"model": model}))
+        if not self.alive():
+            return model
+        rid = uuid.uuid4().hex[:8]
+        fut = asyncio.get_running_loop().create_future()
+        self.pending[rid] = fut
+        try:
+            await self._send({"type": "control_request", "request_id": rid,
+                              "request": {"subtype": "set_model", "model": model}})
+            r = await asyncio.wait_for(fut, 10)
+            resolved = ((r.get("response") or {}).get("response") or {}).get("model") or model
+            log.info("model switched to %s (%s)", model, resolved)
+            return resolved
+        finally:
+            self.pending.pop(rid, None)
 
     # session bookkeeping persists across server restarts
     def _load_session(self) -> str | None:
@@ -311,8 +349,10 @@ class Worker:
             resume = None
         args = [CLAUDE_BIN, "-p", "--input-format", "stream-json",
                 "--output-format", "stream-json", "--verbose",
-                "--include-partial-messages", "--model", MODEL,
-                "--permission-mode", "auto",
+                "--include-partial-messages", "--model", self.model,
+                # Same as his own sessions (Dec 10 2026); voice-settings.json keeps a short
+                # hard-deny list and the spoken-yes guard for deletions (delete_guard.py).
+                "--permission-mode", "bypassPermissions",
                 "--settings", str(HERE / "voice-settings.json"),
                 "--append-system-prompt", (HERE / "voice-prompt.md").read_text(),
                 "--mcp-config", json.dumps({"mcpServers": {"sakuvision": {
@@ -416,6 +456,11 @@ class Worker:
                 if not t.full.endswith(" "):
                     t.full += " "
                 await t.sink({"t": "working", "id": t.id, "what": name})
+        elif typ == "control_response":
+            rid = (j.get("response") or {}).get("request_id")
+            f = self.pending.get(rid)
+            if f and not f.done():
+                f.set_result(j)
         elif typ == "result":
             usage = j.get("usage") or {}
             self.context_tokens = (usage.get("input_tokens", 0) + usage.get("cache_read_input_tokens", 0)
@@ -430,6 +475,7 @@ class Worker:
                     await alert("limit", f"SakuVision: Claude usage limit hit ({m.group(0)})", 3 * 3600)
                 await t.sink({"t": "error", "id": t.id, "text": msg})
             elif t and not t.cancelled:
+                self.prev_answer = t.full[-600:]
                 self.limit_until = None
                 await t.say(t.split.flush())
                 await t.drained()
@@ -456,7 +502,13 @@ class Worker:
                     "type": "base64", "media_type": "image/jpeg",
                     "data": base64.b64encode(jpeg).decode()}})
             content.append({"type": "text", "text": text or "(no words, just look)"})
+            spoken = re.sub(r"^(\[[^\]]*\]\s*)+", "", text or "").strip()
+            spoken = re.sub(r"^\(Typed by Brandon on his PC, not spoken\.\)\s*", "", spoken)
+            self.confirm_tid = tid if ("?" in self.prev_answer and is_yes(spoken)) else None
+            if self.confirm_tid:
+                log.info("delete guard: '%s' is a yes to the last question", spoken[:60])
             self.turn = Turn(tid, sink, vo)
+            self.last_ask = time.time()
             if self.turn.vo:   # GPU leaves idle clocks while Claude thinks
                 asyncio.create_task(voice.post("/warm", {"engine": self.turn.vo["engine"]}, 10))
             await self._send({"type": "user", "message": {"role": "user", "content": content},
@@ -478,16 +530,33 @@ class Worker:
             t.done.set()
         log.info("cancelled %s", tid)
 
-    async def maybe_rotate(self) -> None:
-        """Fresh session nightly or when the context is huge — only while idle."""
-        if self.turn and not self.turn.done.is_set():
+    async def maybe_compact(self) -> None:
+        """Condense a very large conversation while idle. Never starts a fresh one."""
+        if (self.turn and not self.turn.done.is_set()) or not self.alive():
             return
-        now = dt.datetime.now()
-        due_day = self.started_day and self.started_day != now.date().isoformat() and now.hour >= ROTATE_HOUR
-        if due_day or self.context_tokens > ROTATE_TOKENS:
-            log.info("rotating session (day=%s tokens=%s)", self.started_day, self.context_tokens)
-            await self.stop()
-            await self.start(fresh=True)
+        if self.context_tokens < COMPACT_TOKENS or time.time() - self.last_ask < COMPACT_IDLE_S:
+            return
+        async with self.lock:
+            log.info("compacting conversation (%s tokens)", self.context_tokens)
+            self.turn = None
+            done = asyncio.Event()
+            t = Turn("compact", self._compact_sink(done))
+            t.cancelled = True          # nothing from it is spoken
+            self.turn = t
+            await self._send({"type": "user", "message": {"role": "user", "content": [
+                {"type": "text", "text": "/compact"}]}, "parent_tool_use_id": None})
+            try:
+                await asyncio.wait_for(t.done.wait(), 600)
+            except asyncio.TimeoutError:
+                log.warning("compact did not finish in 10 min")
+            log.info("compact finished (%s tokens reported)", self.context_tokens)
+            self.context_tokens = 0     # the next answer reports the real (smaller) size
+
+    @staticmethod
+    def _compact_sink(_done: asyncio.Event):
+        async def sink(_msg: dict) -> None:
+            return None
+        return sink
 
 
 # ── web app ────────────────────────────────────────────────────────────────
@@ -531,6 +600,65 @@ async def _safe_send(ws: web.WebSocketResponse, msg: dict) -> None:
 
 
 hub = Hub()
+
+
+PRONOUNCE_FILE = HERE / "pronounce.json"
+_pron: dict = {"mtime": 0.0, "rx": None, "map": {}, "units": None}
+
+
+def _load_pron() -> None:
+    try:
+        local = PRONOUNCE_FILE.with_name("pronounce.local.json")
+        mt = PRONOUNCE_FILE.stat().st_mtime + (local.stat().st_mtime if local.exists() else 0)
+        if mt == _pron["mtime"]:
+            return
+        d = json.loads(PRONOUNCE_FILE.read_text())
+        if local.exists():
+            ld = json.loads(local.read_text())
+            d.setdefault("words", {}).update(ld.get("words", {}))
+            d.setdefault("units", {}).update(ld.get("units", {}))
+        words = d.get("words", {})
+        keys = sorted(words, key=len, reverse=True)
+        _pron["map"] = words
+        _pron["rx"] = re.compile(r"(?<![\w-])(" + "|".join(re.escape(k) for k in keys) + r")(?![\w-])") if keys else None
+        units = d.get("units", {})
+        _pron["units"] = (re.compile(r"(\d)\s?(" + "|".join(re.escape(u) for u in sorted(units, key=len, reverse=True))
+                                     + r")(?![\w])"), units) if units else None
+        _pron["mtime"] = mt
+    except Exception as e:
+        log.warning("pronounce.json not loaded: %r", e)
+
+
+def pronounce(text: str) -> str:
+    """Spoken form of a sentence (the app still shows the written one)."""
+    _load_pron()
+    if _pron["rx"]:
+        text = _pron["rx"].sub(lambda m: _pron["map"][m.group(1)], text)
+    if _pron["units"]:
+        rx, units = _pron["units"]
+        text = rx.sub(lambda m: f"{m.group(1)} {units[m.group(2)]}", text)
+    # CamelCase product names not in the list: "SakuFoo" -> "Saku Foo"
+    text = re.sub(r"\bSaku([A-Z][a-z]+)", r"Saku \1", text)
+    return text
+
+
+YES_WORDS = re.compile(
+    r"\b(yes|yeah|yea|yep|yup|ya|yah|sure|ok|okay|k|alright|all right|of course|ofcourse|uh huh|uhuh|"
+    r"mhm|mm hmm|go ahead|do it|please do|absolutely|definitely|correct|right|affirmative|"
+    r"sounds good|proceed|go for it|for sure|confirmed|i'?m sure|delete (it|them|those)|do that|"
+    r"that'?s right|yessir|yes sir|please)\b", re.I)
+NO_WORDS = re.compile(r"\b(no|nope|nah|don'?t|do not|wait|stop|cancel|hold on|hang on|never ?mind|not)\b", re.I)
+
+
+def is_yes(text: str) -> bool:
+    """Loose: any kind of yes in his first few words, and no 'no / wait / don't' before it."""
+    t = re.sub(r"^(hey|okay|ok)?\s*(claude|jarvis)[,.!]?\s*", "", text.strip(), flags=re.I)
+    head = " ".join(t.split()[:6])
+    m = YES_WORDS.search(head)
+    if not m:
+        return False
+    n = NO_WORDS.search(head)
+    return not (n and n.start() < m.start())
 
 
 def compose(text: str, mode_id: str | None, src: str) -> str:
@@ -757,6 +885,37 @@ async def internal_look(request: web.Request) -> web.Response:
     return web.Response(body=f[1], content_type="image/jpeg", headers={"X-SakuVision-Note": note})
 
 
+async def internal_confirm(request: web.Request) -> web.Response:
+    """delete_guard.py: 200 if the question being answered is his yes to the last question."""
+    if not allowed(request) or not (request.remote or "").startswith("127."):
+        return web.Response(status=401)
+    w = hub.worker
+    ok = bool(w.turn and not w.turn.done.is_set() and w.confirm_tid == w.turn.id)
+    hub.event("tool", "delete allowed (he said yes)" if ok else "delete held: asking him first")
+    return web.Response(status=200 if ok else 403, text="yes" if ok else "no")
+
+
+async def internal_model(request: web.Request) -> web.Response:
+    """switch_model tool: GET = current model, POST {"model": ...} = switch in place."""
+    if not allowed(request) or not (request.remote or "").startswith("127."):
+        return web.Response(status=401)
+    if request.method == "POST":
+        want = str((await request.json()).get("model") or "").strip()
+        if not want:
+            return web.Response(status=400, text="no model given")
+        # Switching while it is answering is fine: the reply to this question continues on the
+        # current model and the next question uses the new one.
+        try:
+            resolved = await hub.worker.set_model(want)
+        except Exception as e:
+            log.warning("set_model %s failed: %r", want, e)
+            return web.Response(status=500, text=f"Could not switch: {e}")
+        hub.event("tool", f"model switched to {resolved}")
+        return web.Response(text=f"Switched. Model is now {resolved}; his next question uses it. "
+                                 "The conversation and memory are unchanged.")
+    return web.Response(text=f"Current model setting: {hub.worker.model}.")
+
+
 # ── PC dashboard ───────────────────────────────────────────────────────────
 def status() -> dict:
     h_pic = hub.last_pic
@@ -804,7 +963,7 @@ async def pc_speak(text: str) -> str | None:
     vo = hub.app.get("voice") if isinstance(hub.app.get("voice"), dict) else None
     msg = {"t": "announce", "id": "pc-" + uuid.uuid4().hex[:12], "text": text}
     if vo and vo.get("engine"):
-        b = await voice.synth(vo["engine"], vo.get("voice", ""), text, float(vo.get("speed") or 1.0),
+        b = await voice.synth(vo["engine"], vo.get("voice", ""), pronounce(text), float(vo.get("speed") or 1.0),
                               VOICE_SLOW_TIMEOUT if vo["engine"] in VOICE_SLOW else VOICE_COLD_TIMEOUT)
         if b:
             msg |= {"audio": base64.b64encode(b).decode(), "fmt": "mp3"}
@@ -865,7 +1024,7 @@ async def housekeeping(_app: web.Application) -> None:
     while True:
         await asyncio.sleep(60)
         try:
-            await hub.worker.maybe_rotate()
+            await hub.worker.maybe_compact()
             h = json.loads((await health(None)).text)
             d = h["profileDaysLeft"]
             if d is not None and d < 2:
@@ -904,6 +1063,8 @@ def main() -> None:
     app.router.add_get("/dash/ws", dash_ws)
     app.router.add_get("/dash/pic", dash_pic)
     app.router.add_get("/internal/look", internal_look)
+    app.router.add_route("*", "/internal/model", internal_model)
+    app.router.add_get("/internal/confirm", internal_confirm)
     app.on_startup.append(on_start)
     app.on_cleanup.append(on_stop)
     web.run_app(app, host="0.0.0.0", port=PORT, access_log=None, print=None)

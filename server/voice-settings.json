@@ -16,7 +16,22 @@
       "Bash(dd *)"
     ],
     "allow": [
-      "mcp__sakuvision__look"
+      "mcp__sakuvision__look",
+      "mcp__sakuvision__switch_model"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 /home/saku/sakuvision/server/delete_guard.py",
+            "timeout": 10
+          }
+        ]
+      }
     ]
   }
 }

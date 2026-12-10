@@ -59,3 +59,12 @@ app log, connections; last 400 in memory) and accepts `{"t":"speak"|"ask","text"
   the server then uses the frame they upload with every question.
 - The app no longer takes photos from phrases in his speech (`wantsPhoto` is unused); quick-question
   buttons still take a photo.
+
+## Voice Claude setup (Dec 10 2026)
+- Model: `opus` alias by default (newest Opus); `switch_model` MCP tool -> `POST /internal/model` -> stream-json
+  `control_request` `set_model` (in place, same conversation); choice kept in `STATE/model.json`.
+- One conversation for good: no nightly fresh session. Past `COMPACT_TOKENS` and idle `COMPACT_IDLE_S`, the
+  server sends `/compact`. Permission mode `bypassPermissions`; `voice-settings.json` keeps a hard-deny list.
+- Delete guard: PreToolUse hook `server/delete_guard.py` blocks deleting/destroying commands and MCP tools unless
+  `GET /internal/confirm` says the current question is his yes (`is_yes`) to a previous answer that asked something.
+- Pronunciation: `server/pronounce.json` (+ git-ignored `pronounce.local.json`) rewrites words/units before TTS only.
