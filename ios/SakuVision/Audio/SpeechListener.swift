@@ -26,6 +26,8 @@ final class SpeechListener: ObservableObject {
   var onUtterance: ((String) -> Void)?
 
   var silenceSeconds: Double = 0.6
+  /// Diagnostics.
+  var onLog: ((String) -> Void)?
 
   private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
   private let engine = AVAudioEngine()
@@ -77,6 +79,7 @@ final class SpeechListener: ObservableObject {
 
   private func begin() {
     guard authorized, let recognizer, recognizer.isAvailable else {
+      onLog?("recognizer unavailable (authorized=\(authorized))")
       scheduleRestart(after: 2)
       return
     }
@@ -108,6 +111,7 @@ final class SpeechListener: ObservableObject {
       try engine.start()
     } catch {
       NSLog("[SakuVision] audio engine start failed: \(error.localizedDescription)")
+      onLog?("audio engine start failed: \(error.localizedDescription)")
       input.removeTap(onBus: 0)
       tapInstalled = false
       scheduleRestart(after: 1)
@@ -185,6 +189,7 @@ final class SpeechListener: ObservableObject {
 
   private func finishUtterance() {
     let text = partial.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !text.isEmpty { onLog?("heard: \"\(text.prefix(80))\"") }
     end()
     if !text.isEmpty { onUtterance?(text) }
     scheduleRestart(after: 0.05)

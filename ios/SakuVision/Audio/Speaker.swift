@@ -9,6 +9,11 @@ final class Speaker: NSObject, ObservableObject {
 
   /// All queued sentences for the current answer have been spoken.
   var onFinished: ((String) -> Void)?
+  /// Diagnostics.
+  var onLog: ((String) -> Void)?
+  /// Text of the answer currently being spoken (for echo detection).
+  private(set) var spokenText = ""
+  private(set) var speakingSince = Date.distantPast
 
   private let synth = AVSpeechSynthesizer()
   private var answerID: String?
@@ -74,8 +79,10 @@ final class Speaker: NSObject, ObservableObject {
   }
 
   func stop() {
+    if isSpeaking { onLog?("speaker stop()") }
     synth.stopSpeaking(at: .immediate)
     answerID = nil
+    spokenText = ""
     pending.removeAll()
     inFlight = 0
     isSpeaking = false
@@ -84,6 +91,7 @@ final class Speaker: NSObject, ObservableObject {
   private func reset(for id: String) {
     synth.stopSpeaking(at: .immediate)
     answerID = id
+    spokenText = ""
     pending.removeAll()
     nextSeq = 0
     inFlight = 0
@@ -98,7 +106,11 @@ final class Speaker: NSObject, ObservableObject {
       u.rate = rate
       u.prefersAssistiveTechnologySettings = false
       inFlight += 1
+      if !isSpeaking { speakingSince = Date() }
       isSpeaking = true
+      spokenText += " " + text
+      let route = AVAudioSession.sharedInstance().currentRoute.outputs.map { "\($0.portType.rawValue):\($0.portName)" }.joined(separator: ",")
+      onLog?("speak seq=\(nextSeq - 1) out=[\(route)] voice=\(voice?.identifier ?? "nil") \"\(text.prefix(60))\"")
       synth.speak(u)
     }
   }
@@ -123,11 +135,19 @@ final class Speaker: NSObject, ObservableObject {
 }
 
 extension Speaker: AVSpeechSynthesizerDelegate {
+  nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
+    Task { @MainActor in self.onLog?("utterance started") }
+  }
+
   nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-    Task { @MainActor in self.utteranceEnded() }
+    Task { @MainActor in
+      self.onLog?("utterance finished")
+      self.utteranceEnded()
+    }
   }
 
   nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-    // stop()/reset() already cleared the counters; nothing to do.
+    // stop()/reset() already cleared the counters.
+    Task { @MainActor in self.onLog?("utterance cancelled") }
   }
 }

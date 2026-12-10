@@ -25,7 +25,11 @@ final class GlassesManager: ObservableObject {
   @Published private(set) var donned: Bool?
   @Published private(set) var cameraPermission: PermissionStatus?
   @Published private(set) var needsGlassesUpdate = false
-  @Published private(set) var lastError: String?
+  @Published private(set) var lastError: String? {
+    didSet { if let e = lastError, e != oldValue { onLog?("glasses error: \(e)") } }
+  }
+  /// Diagnostics.
+  var onLog: ((String) -> Void)?
 
   /// Push-to-talk from the glasses.
   var onTrigger: ((Trigger) -> Void)?
@@ -382,11 +386,19 @@ final class GlassesManager: ObservableObject {
     // A frame from the last half second is "now" for a question about what you see.
     let freshness = asked.addingTimeInterval(-0.5)
     let deadline = asked.addingTimeInterval(timeout)
+    onLog?("captureFrame: camera=\(camera != nil) usable=\(cameraUsable) stream=\(String(describing: streamState))")
     while Date() < deadline {
-      if decoder.latestAt >= freshness, let jpeg = decoder.latestJPEG() { return jpeg }
-      if camera == nil && !cameraUsable { return nil }
+      if decoder.latestAt >= freshness, let jpeg = decoder.latestJPEG() {
+        onLog?(String(format: "frame ready in %.2f s (%d bytes %dx%d)", Date().timeIntervalSince(asked), jpeg.0.count, jpeg.1, jpeg.2))
+        return jpeg
+      }
+      if camera == nil && !cameraUsable {
+        onLog?("captureFrame: camera not usable (session=\(session.map { String(describing: $0.state) } ?? "nil") perm=\(String(describing: cameraPermission)))")
+        return nil
+      }
       try? await Task.sleep(nanoseconds: 50_000_000)
     }
+    onLog?("captureFrame: no frame after \(timeout) s (stream=\(String(describing: streamState)))")
     return nil
   }
 
@@ -409,6 +421,7 @@ final class GlassesManager: ObservableObject {
 
   private func streamStateChanged(_ state: StreamState) {
     streamState = state
+    onLog?("camera stream: \(String(describing: state))")
     if state == .stopped {
       streamBag.clear()
       camera?.stop()

@@ -11,11 +11,13 @@ Total about 30–40 minutes. Do them in order; tell Claude after each block.
    paste to Claude with your GitHub username.
 
 ## B. Meta developer account + identity check — 10 min
-1. On your phone, open wearables.developer.meta.com and sign up / log in with your normal
-   Meta (Facebook/Instagram) account. It may ask you to create a Managed Meta Account
-   organization — accept the defaults.
+1. Open wearables.developer.meta.com and click **Register** (top right), NOT Login. It sends you
+   to work.meta.com to create a separate *Managed Meta Account* (work account) + organization
+   (you are the admin; any name, e.g. "Saku"). Use a different email than your personal Meta
+   account (precaution; Meta's docs don't say whether the same email works).
 2. Complete Identity Verification (government photo ID + live selfie). Must be 18+.
-3. When asked for a test account, connect the same personal Meta account your glasses use.
+3. Team → Members → your row → under "Meta account" click **Connect** → enter your glasses
+   account email → **Get link** → open it while logged in as that account → accept.
    (Known Meta bugs right now: a signup code may be rejected, or "Couldn't use this email". If
    that happens, screenshot it and tell Claude — don't fight it.)
 

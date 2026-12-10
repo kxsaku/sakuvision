@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SakuVision setup</title>
+<meta name="claude:search" content="A one-time setup checklist for connecting smart glasses to a home-server voice assistant. Seven numbered steps with tick boxes, time estimates and a progress meter at the top. Reads like a printed install card or a pre-flight checklist.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@500;650;750&family=Inter:wght@400;500&display=swap" rel="stylesheet">
+<style>
+/* VOICE: calm, exact, a technician's install card.
+   IDEA: a pre-flight checklist: numbered steps you tick off, progress up top.
+   PICTURE: the live checklist itself, led by a large progress meter.
+   COLOUR and TYPE: white / graphite, one cobalt accent for done and links; Inter Tight + Inter.
+   LAYOUT: one column, max 760px, big tappable step cards that collapse when ticked. */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0f1115);--ink:light-dark(#14171c,#e9ecf1);--mute:light-dark(#5b6370,#9aa3b2);--line:light-dark(#e3e6eb,#262a33);--card:light-dark(#f6f7f9,#161a21);--acc:light-dark(#2346d8,#7d94ff);--accbg:light-dark(#e8ecff,#1c2342)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+.wrap{max-width:760px;margin:0 auto;padding:clamp(24px,5vw,56px) max(5vw,16px) 64px}
+h1{font:750 clamp(32px,6vw,46px)/1.05 "Inter Tight",Inter,sans-serif;margin:0 0 10px;text-wrap:balance}
+.lede{color:var(--mute);margin:0 0 26px;max-width:62ch}
+.meter{display:flex;align-items:center;gap:18px;padding:20px;border:1px solid var(--line);border-radius:16px;margin-bottom:26px}
+.big{font:750 clamp(40px,9vw,60px)/1 "Inter Tight",sans-serif;white-space:nowrap}
+.bar{flex:1;height:12px;background:var(--line);border-radius:99px;overflow:hidden}
+.bar i{display:block;height:100%;width:0;background:var(--acc);border-radius:99px;transition:width .4s ease}
+.meter small{display:block;color:var(--mute);margin-top:8px;font-size:14px}
+ol{list-style:none;margin:0;padding:0;display:grid;gap:14px}
+.step{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px 18px 18px 18px}
+.head{display:flex;gap:14px;align-items:flex-start}
+.tick{flex:none;width:44px;height:44px;border-radius:12px;border:2px solid var(--line);background:var(--bg);color:transparent;font:750 22px/1 "Inter Tight";cursor:pointer;display:grid;place-items:center}
+.tick:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+.step.done .tick{background:var(--acc);border-color:var(--acc);color:#fff}
+.step.done{background:var(--accbg);border-color:transparent}
+.step.done .body{display:none}
+h2{font:650 20px/1.25 "Inter Tight",sans-serif;margin:2px 0 2px}
+.meta{color:var(--mute);font-size:14px}
+.body{margin:12px 0 0 58px}
+.body ol{display:block;list-style:decimal;padding-left:20px}
+.body li{margin:6px 0}
+.who{margin-top:10px;font-size:14px;color:var(--mute);border-left:3px solid var(--acc);padding-left:10px}
+.warn{margin-top:10px;font-size:14px}
+code{font:14px/1.4 ui-monospace,Menlo,monospace;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:1px 5px;overflow-wrap:anywhere}
+a{color:var(--acc)}
+.foot{margin-top:30px;color:var(--mute);font-size:14px}
+button.reset{margin-top:10px;background:none;border:1px solid var(--line);color:var(--mute);border-radius:10px;padding:10px 14px;font:500 14px Inter;cursor:pointer;min-height:44px}
+@media(max-width:600px){.body{margin-left:0}.meter{flex-wrap:wrap}}
+@media(prefers-reduced-motion:reduce){.bar i{transition:none}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>SakuVision: your one-time setup</h1>
+  <p class="lede">The server, the app and the auto-renewal are already built and running on docker-host. These are the only steps that need you. Do them in order and tell Claude in chat after each one.</p>
+
+  <div class="meter" aria-live="polite">
+    <div class="big" id="count">0/7</div>
+    <div style="flex:1"><div class="bar"><i id="fill"></i></div><small id="left">About 40 minutes in total</small></div>
+  </div>
+
+  <ol id="steps"></ol>
+
+  <p class="foot">Ticks are saved in this browser only. After setup there is nothing to maintain: Claude watches the server, the app's signature and the glasses connection, and pings you in Discord only if something needs your hands (for example after a glasses firmware update).</p>
+  <button class="reset" id="reset" type="button">Clear all ticks</button>
+</div>
+<script>
+{
+const steps=[
+ {t:"GitHub repo and token",m:"3 min · phone browser, not the GitHub app",b:`<ol>
+<li>Open <a href="https://github.com/new">github.com/new</a>. Name it <code>sakuvision</code>, choose Public, leave README, .gitignore and license unchecked, then Create repository.</li>
+<li>Open <a href="https://github.com/settings/personal-access-tokens/new">github.com/settings/personal-access-tokens/new</a>. Name <code>sakuvision-ci</code>, expiration 90 days, resource owner = you.</li>
+<li>Repository access: Only select repositories, pick sakuvision.</li>
+<li>Repository permissions: Actions = Read-only, Contents = Read and write, Workflows = Read and write. Leave the rest at No access.</li>
+<li>Generate token, copy it (starts with <code>github_pat_</code>, shown once), paste it in chat with your GitHub username.</li></ol>
+<div class="who">Claude then pushes the code and builds the app on GitHub's free Mac machines (about 10 minutes per build).</div>`},
+ {t:"Meta developer account and ID check",m:"10 min · phone",b:`<ol>
+<li>Open <a href="https://wearables.developer.meta.com">wearables.developer.meta.com</a> and click <b>Register</b> (top right), not Login. It sends you to work.meta.com to create a separate work account and organization; you are the admin, any name works. Use a different email than your glasses account.</li>
+<li>Complete Identity Verification: government photo ID plus a live selfie.</li>
+<li>Team, Members, your row, under Meta account click <b>Connect</b>. Enter your glasses account email, Get link, open it while logged in as that account, accept.</li></ol>
+<div class="warn">Meta has open bugs here ("signup code rejected", "Couldn't use this email"). If you hit one, screenshot it for Claude rather than retrying.</div>`},
+ {t:"Developer Mode for the glasses",m:"2 min · Meta AI app",b:`<ol>
+<li>Glasses on and connected.</li>
+<li>Meta AI app: Settings, App Info, tap the version number five times, turn on Developer Mode, Enable. The glasses may restart.</li>
+<li>Optional: your glasses, Device settings, Updates, turn automatic updates off. Every glasses update switches Developer Mode off again.</li></ol>`},
+ {t:"iPhone Developer Mode and pairing",m:"10 min · iPhone, maybe Saku-PC",b:`<ol>
+<li>Tell Claude your iOS version (Settings, General, About).</li>
+<li>Settings, Privacy and Security, Developer Mode, On. The phone restarts; confirm Turn On.</li>
+<li>Create the pairing file with Claude live. On iOS 27 or later this works over Wi-Fi with no cable; otherwise plug into Saku-PC once and tap Trust.</li></ol>
+<div class="who">The pairing lets docker-host renew the app every week over Tailscale. Your phone just needs to be unlocked on any Wi-Fi now and then.</div>`},
+ {t:"A spare Apple ID for signing",m:"5 min",b:`<ol>
+<li>Create a new free Apple ID used only for this, never your main one: <a href="https://account.apple.com">account.apple.com</a>.</li>
+<li>Claude signs it into the renewal tool. Read Claude the 2FA code Apple sends.</li></ol>`},
+ {t:"Install and first launch",m:"5 min",b:`<ol>
+<li>Claude installs SakuVision on your phone over Wi-Fi.</li>
+<li>If asked: Settings, General, VPN and Device Management, trust the developer.</li>
+<li>Open SakuVision, Settings, paste the server token Claude gives you in chat (the server address is pre-filled).</li>
+<li>Tap Connect glasses, allow in Meta AI, come back. Allow microphone and speech recognition.</li>
+<li>Shortcuts app: Automation, new, Bluetooth, your glasses, Is Connected, Run Immediately, action Open App: SakuVision.</li></ol>`},
+ {t:"Test it together",m:"20 min",b:`<ol>
+<li>Double-tap the glasses and ask "what is this?" while looking at something.</li>
+<li>Claude measures response time, double-tap with the phone locked, how fast the camera starts, battery drain and what happens to music, then tunes it.</li></ol>`}
+];
+const KEY="sakuvision-setup-v1";
+let done=[];try{done=JSON.parse(localStorage.getItem(KEY)||"[]")}catch(e){}
+const list=document.getElementById("steps");
+list.innerHTML=steps.map((s,i)=>`<li class="step" id="s${i}"><div class="head"><button class="tick" type="button" aria-pressed="false" aria-label="Mark step ${i+1} done" data-i="${i}">&#10003;</button><div><h2>${i+1}. ${s.t}</h2><div class="meta">${s.m}</div></div></div><div class="body">${s.b}</div></li>`).join("");
+const mins=[3,10,2,10,5,5,20];
+function render(){
+  steps.forEach((s,i)=>{const el=document.getElementById("s"+i),on=done.includes(i);el.classList.toggle("done",on);el.querySelector(".tick").setAttribute("aria-pressed",on)});
+  const n=done.length;document.getElementById("count").textContent=n+"/7";
+  document.getElementById("fill").style.width=(n/7*100)+"%";
+  const rest=mins.reduce((a,m,i)=>a+(done.includes(i)?0:m),0);
+  document.getElementById("left").textContent=n===7?"All done. Tell Claude in chat.":`About ${rest} minutes left`;
+  try{localStorage.setItem(KEY,JSON.stringify(done))}catch(e){}
+}
+list.addEventListener("click",e=>{const b=e.target.closest(".tick");if(!b)return;const i=+b.dataset.i;done=done.includes(i)?done.filter(x=>x!==i):[...done,i];render()});
+document.getElementById("reset").addEventListener("click",()=>{done=[];render()});
+render();
+}
+</script>
+</body>
+</html>

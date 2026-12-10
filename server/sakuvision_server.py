@@ -462,6 +462,8 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
             elif t == "hello":
                 hub.device = {k: j.get(k) for k in ("app", "build", "device", "profileExpires")}
                 log.info("hello %s", hub.device)
+            elif t == "log":
+                log.info("app[%s]: %s", j.get("phase", "?"), str(j.get("msg", ""))[:300])
             elif t == "state":
                 hub.glasses = j.get("glasses") or {}
             elif t == "ping":

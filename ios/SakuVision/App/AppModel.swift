@@ -95,8 +95,21 @@ final class AppModel: ObservableObject {
     refreshListening()
   }
 
+  /// Diagnostics: mirrored to the server log (journalctl --user -u sakuvision).
+  func trace(_ msg: String) {
+    NSLog("[SakuVision] \(msg)")
+    guard server.isConnected else { return }
+    server.send(["t": "log", "msg": msg, "phase": phase.rawValue])
+  }
+
   private func wire() {
-    glasses.onTrigger = { [weak self] _ in self?.wake() }
+    speaker.onLog = { [weak self] in self?.trace($0) }
+    listener.onLog = { [weak self] in self?.trace($0) }
+    glasses.onLog = { [weak self] in self?.trace($0) }
+    glasses.onTrigger = { [weak self] trig in
+      self?.trace("trigger \(trig)")
+      self?.wake()
+    }
     glasses.onStateChange = { [weak self] in self?.sendState() }
 
     listener.onSpeechStarted = { [weak self] text in self?.speechStarted(text) }
@@ -174,6 +187,7 @@ final class AppModel: ObservableObject {
     Task {
       defer { frameInFlight = false }
       guard let frame = await glasses.captureFrame() else { return }
+      trace("frame sent \(frame.0.count) bytes")
       server.send([
         "t": "frame", "jpeg": frame.0.base64EncodedString(), "src": "glasses", "w": frame.1, "h": frame.2,
       ])
@@ -190,6 +204,17 @@ final class AppModel: ObservableObject {
   /// echo from the speaker doesn't cut the answer off.
   private func bargeInIfNeeded(_ text: String) {
     guard phase == .speaking, settings.voiceBargeIn, text.split(separator: " ").count >= 2 else { return }
+    // Echo guard: the mic can pick up our own voice from the glasses speakers.
+    // Ignore the first second of an answer, and anything that mostly repeats what we are saying.
+    if Date().timeIntervalSince(speaker.speakingSince) < 1.2 {
+      trace("barge-in ignored (too early): \"\(text.prefix(60))\"")
+      return
+    }
+    if AppModel.looksLikeEcho(heard: text, spoken: speaker.spokenText) {
+      trace("barge-in ignored (echo): \"\(text.prefix(60))\"")
+      return
+    }
+    trace("barge-in: \"\(text.prefix(60))\"")
     interrupt()
     armedUntil = Date().addingTimeInterval(10)
     set(.listening)
@@ -222,6 +247,17 @@ final class AppModel: ObservableObject {
     ask(text)
   }
 
+  static func looksLikeEcho(heard: String, spoken: String) -> Bool {
+    func words(_ s: String) -> [String] {
+      s.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+    }
+    let h = words(heard)
+    guard !h.isEmpty else { return false }
+    let said = Set(words(spoken))
+    let overlap = h.filter { said.contains($0) }.count
+    return Double(overlap) / Double(h.count) >= 0.5
+  }
+
   static func stripWakeWord(_ text: String) -> String? {
     let lower = text.lowercased()
     for w in AppSettings.wakeWords where lower.hasPrefix(w) {
@@ -246,11 +282,12 @@ final class AppModel: ObservableObject {
     transcript.append(Line(fromUser: true, text: text))
     trimTranscript()
     let useFrame = settings.useCamera
+    trace("ask frameInFlight=\(frameInFlight) useFrame=\(useFrame): \"\(text.prefix(80))\"")
     if frameInFlight {
       // The wake-time frame is still on its way (camera just started): give it up to
-      // 1.5 s so the question is answered with the picture, not without it.
+      // 3 s so the question is answered with the picture, not without it.
       Task { @MainActor [weak self] in
-        let deadline = Date().addingTimeInterval(1.5)
+        let deadline = Date().addingTimeInterval(3.0)
         while let self, self.frameInFlight, Date() < deadline {
           try? await Task.sleep(nanoseconds: 50_000_000)
         }
@@ -267,6 +304,7 @@ final class AppModel: ObservableObject {
   }
 
   func interrupt() {
+    trace("interrupt")
     if let id = currentAskID { server.send(["t": "cancel", "id": id]) }
     currentAskID = nil
     watchdog?.cancel()
@@ -293,7 +331,10 @@ final class AppModel: ObservableObject {
     let id = m["id"] as? String
     switch t {
     case "say":
-      guard let id, id == currentAskID, let text = m["text"] as? String else { return }
+      guard let id, id == currentAskID, let text = m["text"] as? String else {
+        trace("say dropped (id mismatch: got \(id ?? "nil"), current \(currentAskID ?? "nil"))")
+        return
+      }
       let seq = (m["seq"] as? Int) ?? (m["seq"] as? NSNumber)?.intValue ?? 0
       watchdog?.cancel()
       if seq == 0 {
@@ -308,6 +349,7 @@ final class AppModel: ObservableObject {
       guard id == currentAskID else { return }
       startWatchdog(seconds: 180)  // tool work can take a while
     case "done":
+      trace("done \(id ?? "nil") phase=\(phase.rawValue)")
       guard let id, id == currentAskID else { return }
       watchdog?.cancel()
       speaker.markDone(id: id)
