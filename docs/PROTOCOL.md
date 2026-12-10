@@ -25,7 +25,7 @@ One WebSocket between the iPhone app and the server on docker-host.
 | t | fields | meaning |
 |---|---|---|
 | `ready` | `session`, `model` | handshake reply. |
-| `say` | `id`, `seq`, `text` | one sentence, plain text, ready for TTS. Speak in `seq` order as they arrive (stream, don't wait for `done`). |
+| `say` | `id`, `seq`, `text` | one sentence, plain text, ready for TTS. `seq` starts at 0. Speak in `seq` order as they arrive (stream, don't wait for `done`). |
 | `delta` | `id`, `text` | raw streamed text, for the on-screen transcript only. |
 | `working` | `id`, `what` | Claude started a tool (e.g. "Checking Plex"). App may show a spinner / soft earcon. |
 | `done` | `id`, `text` (full answer), `ms` (server time ask→done), `firstMs` (ask→first `say`) | answer finished. |

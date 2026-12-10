@@ -398,7 +398,7 @@ final class GlassesManager: ObservableObject {
       }
       try? await Task.sleep(nanoseconds: 50_000_000)
     }
-    onLog?("captureFrame: no frame after \(timeout) s (stream=\(String(describing: streamState)))")
+    onLog?("captureFrame: no frame after \(timeout) s (stream=\(String(describing: streamState))) decoder: \(decoder.stats())")
     return nil
   }
 

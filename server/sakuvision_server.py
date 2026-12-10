@@ -147,8 +147,8 @@ class Turn:
                 return
             if self.first_ms is None:
                 self.first_ms = int((time.monotonic() - self.t0) * 1000)
-            self.seq += 1
             await self.sink({"t": "say", "id": self.id, "seq": self.seq, "text": s})
+            self.seq += 1         # seq starts at 0 (the app speaks 0, 1, 2 ... in order)
 
 
 class Worker:

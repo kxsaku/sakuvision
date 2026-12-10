@@ -21,6 +21,15 @@ final class FrameDecoder: @unchecked Sendable {
     var awaitingKeyframe = true
     var latest: CVPixelBuffer?
     var latestAt: Date = .distantPast
+    // Diagnostics.
+    var framesIn = 0
+    var keyframes = 0
+    var decoded = 0
+    var skippedWaitingKey = 0
+    var lastCreateStatus: OSStatus = 0
+    var lastDecodeStatus: OSStatus = 0
+    var softwareOnly = true
+    var mediaSubtype = ""
   }
 
   private let lock = OSAllocatedUnfairLock(uncheckedState: State())
@@ -28,12 +37,31 @@ final class FrameDecoder: @unchecked Sendable {
 
   /// Decode one frame (call from the SDK's frame callback thread).
   func decode(_ sample: CMSampleBuffer) {
+    // Some SDK builds may hand over already-decoded frames: use them directly.
+    if let image = CMSampleBufferGetImageBuffer(sample) {
+      lock.withLockUnchecked { s in
+        s.framesIn += 1
+        s.decoded += 1
+        s.mediaSubtype = "pixelbuffer"
+        s.latest = image
+        s.latestAt = Date()
+      }
+      return
+    }
     guard CMSampleBufferGetDataBuffer(sample) != nil,
       let format = CMSampleBufferGetFormatDescription(sample)
-    else { return }
+    else {
+      lock.withLockUnchecked { $0.framesIn += 1; $0.mediaSubtype = "no-data" }
+      return
+    }
     let keyframe = FrameDecoder.isKeyframe(sample)
 
     let session: VTDecompressionSession? = lock.withLockUnchecked { s in
+      s.framesIn += 1
+      if keyframe { s.keyframes += 1 }
+      if s.mediaSubtype.isEmpty || s.mediaSubtype == "no-data" {
+        s.mediaSubtype = FrameDecoder.fourCC(CMFormatDescriptionGetMediaSubType(format))
+      }
       if let current = s.format, !CMFormatDescriptionEqual(current, otherFormatDescription: format) {
         if let old = s.session { VTDecompressionSessionInvalidate(old) }
         s.session = nil
@@ -41,9 +69,11 @@ final class FrameDecoder: @unchecked Sendable {
         s.awaitingKeyframe = true
       }
       if s.session == nil {
-        let spec: [String: Any] = [
-          kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder as String: false
-        ]
+        // Software first (survives backgrounding); if that decoder doesn't exist for this
+        // format, fall back to the default (hardware) decoder.
+        let spec: [String: Any] = s.softwareOnly
+          ? [kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder as String: false]
+          : [:]
         let attrs: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
         var created: VTDecompressionSession?
         let status = VTDecompressionSessionCreate(
@@ -53,13 +83,20 @@ final class FrameDecoder: @unchecked Sendable {
           imageBufferAttributes: attrs as CFDictionary,
           outputCallback: nil,
           decompressionSessionOut: &created)
+        s.lastCreateStatus = status
         if status == noErr {
           s.session = created
           s.format = format
           s.awaitingKeyframe = true
+        } else if s.softwareOnly {
+          s.softwareOnly = false  // next frame retries with the default decoder
         }
       }
-      if s.awaitingKeyframe && !keyframe { return nil }
+      // Wait for a keyframe, but never forever (keyframe detection could be wrong).
+      if s.awaitingKeyframe && !keyframe && s.skippedWaitingKey < 30 {
+        s.skippedWaitingKey += 1
+        return nil
+      }
       return s.session
     }
     guard let session else { return }
@@ -75,6 +112,7 @@ final class FrameDecoder: @unchecked Sendable {
     }
 
     lock.withLockUnchecked { s in
+      s.lastDecodeStatus = status
       if status != noErr {
         s.failures += 1
         if s.failures >= 3 {
@@ -89,10 +127,25 @@ final class FrameDecoder: @unchecked Sendable {
       s.failures = 0
       if keyframe { s.awaitingKeyframe = false }
       if let output {
+        s.decoded += 1
         s.latest = output
         s.latestAt = Date()
       }
     }
+  }
+
+  /// One line for the server log.
+  func stats() -> String {
+    lock.withLockUnchecked { s in
+      "in=\(s.framesIn) key=\(s.keyframes) decoded=\(s.decoded) waitKey=\(s.skippedWaitingKey) "
+        + "fmt=\(s.mediaSubtype) create=\(s.lastCreateStatus) decode=\(s.lastDecodeStatus) "
+        + "sw=\(s.softwareOnly) session=\(s.session != nil)"
+    }
+  }
+
+  static func fourCC(_ code: FourCharCode) -> String {
+    let bytes = [24, 16, 8, 0].map { UInt8((code >> $0) & 0xFF) }
+    return String(bytes: bytes, encoding: .ascii) ?? "\(code)"
   }
 
   /// Newest decoded frame time.
