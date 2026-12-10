@@ -72,3 +72,6 @@ app log, connections; last 400 in memory) and accepts `{"t":"speak"|"ask","text"
   `duration_delta` condition (no pitch shift), renders "..." as a hesitation pause and a dash as a short beat
   (the library's normalizer would drop both). Server: "..." no longer ends a sentence; `[slow]`/`[fast]` at a
   sentence start = pace for that sentence (stripped from display and speech).
+- Fillers (uh, um, erm, hmm; "er" is read as "uh"): the Phonon worker synthesizes each alone and reshapes it
+  with Praat (praat-parselmouth in venv-phonon): -2 st, flattened, stretched to 0.40-0.52 s, 40 ms after the
+  phrase before, 150 ms (or 0.42 s after "...") before the rest. "uh huh" / "mm-hmm" are left alone.
