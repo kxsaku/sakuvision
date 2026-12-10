@@ -9,6 +9,9 @@ struct ContentView: View {
   @EnvironmentObject var phoneCam: PhoneCamera
   @State private var showSettings = false
   @State private var viewing: AppModel.SeenImage?
+  /// Auto-scroll with the answer; off while he has scrolled up to read something earlier.
+  @State private var followTranscript = true
+  @State private var bottomVisible = true
 
   var body: some View {
     NavigationStack {
@@ -174,6 +177,12 @@ struct ContentView: View {
 
   // MARK: - Transcript
 
+  /// Changes whenever anything at the end of the conversation grows.
+  private var transcriptScrollKey: String {
+    let last = model.transcript.last
+    return "\(model.transcript.count)|\(last?.text.count ?? 0)|\(last?.images.count ?? 0)|\(listener.partial.count)"
+  }
+
   private var transcriptView: some View {
     ScrollViewReader { proxy in
       ScrollView {
@@ -207,11 +216,28 @@ struct ContentView: View {
               .foregroundStyle(.secondary)
               .id("partial")
           }
+          // Bottom marker: on screen again = he is back at the end, so follow new text again.
+          Color.clear
+            .frame(height: 1)
+            .id("bottom")
+            .onAppear {
+              bottomVisible = true
+              followTranscript = true
+            }
+            .onDisappear { bottomVisible = false }
         }
         .padding(16)
       }
-      .onChange(of: model.transcript.count) { _, _ in
-        if let last = model.transcript.last { withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(last.id) } }
+      // Dragging the list (reading something earlier) stops the auto-follow until he
+      // scrolls back to the end.
+      .simultaneousGesture(
+        DragGesture(minimumDistance: 12)
+          .onChanged { _ in followTranscript = false }
+          .onEnded { _ in followTranscript = bottomVisible })
+      // Follow the answer as it grows sentence by sentence, not only when a new message starts.
+      .onChange(of: transcriptScrollKey) { _, _ in
+        guard followTranscript else { return }
+        withAnimation(.easeOut(duration: 0.25)) { proxy.scrollTo("bottom", anchor: .bottom) }
       }
     }
   }
