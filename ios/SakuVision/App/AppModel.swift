@@ -288,7 +288,8 @@ final class AppModel: ObservableObject {
         photoInFlight = false
         listener.silenceSeconds = settings.silenceSeconds
       }
-      guard let p = await glasses.capturePhotoJPEG(timeout: 5) else { return }
+      // Photos took 2-7 s in the Dec 10 test; 5 s was too short.
+      guard let p = await glasses.capturePhotoJPEG(timeout: 9) else { return }
       lastPhotoAt = Date()
       photoUnused = true
       server.send(["t": "frame", "jpeg": p.0.base64EncodedString(), "src": "photo", "w": p.1, "h": p.2])
@@ -381,6 +382,15 @@ final class AppModel: ObservableObject {
       #"\bread (this|that|it|the)\b"#, #"what does (this|that|it) say"#,
       #"in front of me"#, #"\bidentify\b"#, #"what (kind|type|brand|model|colou?r) (of |is )?"#,
       #"how many .* (are there|do you see|here)"#, #"\bzoom\b"#,
+      // added after the Dec 10 test ("Can you read what it says on the back?", "Check now",
+      // "Can you tell me what this is?" got only blurry video frames)
+      // (narrow on purpose: "check the weather" / "read my email" must NOT take a photo)
+      #"\bread (this|that|it|these|those|what|the (back|front|side|label|sign|text|screen))\b"#,
+      #"\bcheck (now|again|this|that|it|these|those|what)\b"#, #"what does .* say"#, #"\blabel\b"#,
+      #"\bsee (this|that|it|these|those|what|now)\b"#,
+      #"what (this|that|these|those|it) (is|are|says)"#, #"\b(is|are) (this|that|these|those)\b"#,
+      #"\b(how|what) about (now|this|that|these)\b"#, #"^(and |ok |okay )?(now|again|try again)\W*$"#,
+      #"\b(this|that) (one|thing|thingy|item|object|sign|screen|text|tin|can|box|bottle)\b"#,
     ]
     return patterns.contains { t.range(of: $0, options: .regularExpression) != nil }
   }
@@ -414,8 +424,9 @@ final class AppModel: ObservableObject {
       takePhoto("asked to look (final words)")
     }
     Task { @MainActor [weak self] in
-      // Wait (up to 4 s) for the photo / first frame that is on its way.
-      let deadline = Date().addingTimeInterval(4)
+      // Wait for the photo (up to 8 s: he asked to look, so a sharp picture is worth it)
+      // or the first video frame (up to 4 s) that is on its way.
+      let deadline = Date().addingTimeInterval(self?.photoInFlight == true ? 8 : 4)
       while let self, self.frameInFlight || self.photoInFlight, Date() < deadline {
         try? await Task.sleep(nanoseconds: 50_000_000)
       }
@@ -425,7 +436,7 @@ final class AppModel: ObservableObject {
         if self.photoUnused && photoAge < 10 {
           self.photoUnused = false
           self.trace(String(format: "ask uses photo (%.1f s old)", photoAge))
-        } else if let f = self.glasses.newestFrame() {
+        } else if let f = self.glasses.newestFrame(maxAge: 5) {
           // no photo: the newest video frame, taken as he finishes asking
           self.trace("ask uses video frame \(f.0.count) bytes \(f.1)x\(f.2)")
           self.server.send(["t": "frame", "jpeg": f.0.base64EncodedString(), "src": "glasses", "w": f.1, "h": f.2])
