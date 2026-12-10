@@ -209,6 +209,11 @@ class Turn:
         self.vo = vo if vo and vo.get("engine") else None
         self.last_send: asyncio.Task | None = None
         self.audio_first_ms: int | None = None
+        # At most 2 sentences synthesizing at once. Sending all 10 sentences of a long answer
+        # together made the last ones wait in the gateway's queue past VOICE_SAY_TIMEOUT, and the
+        # phone fell back to the iPhone voice mid-answer (Dec 10). The timeout now only counts
+        # time actually spent synthesizing that sentence.
+        self.synth_slots = asyncio.Semaphore(2)
 
     async def say(self, sentences: list[str]) -> None:
         for s in sentences:
@@ -223,10 +228,22 @@ class Turn:
                 continue
             # Synthesize every sentence as soon as it exists (in parallel with Claude still
             # writing), but deliver strictly in order: each send waits for the previous one.
-            audio = asyncio.create_task(voice.synth(self.vo["engine"], self.vo.get("voice", ""), s,
-                                                    float(self.vo.get("speed") or 1.0),
-                                                    VOICE_SLOW_TIMEOUT if self.vo["engine"] in VOICE_SLOW else VOICE_SAY_TIMEOUT))
+            audio = asyncio.create_task(self._synth(s))
             self.last_send = asyncio.create_task(self._deliver(self.last_send, seq, s, audio))
+
+    async def _synth(self, text: str) -> bytes | None:
+        async with self.synth_slots:
+            if self.cancelled:
+                return None
+            vo = self.vo or {}
+            t0 = time.monotonic()
+            b = await voice.synth(vo["engine"], vo.get("voice", ""), text, float(vo.get("speed") or 1.0),
+                                  VOICE_SLOW_TIMEOUT if vo["engine"] in VOICE_SLOW else VOICE_SAY_TIMEOUT)
+            if b is None and not self.cancelled and time.monotonic() - t0 < 3:
+                # a quick failure (not a timeout) gets one retry before the iPhone voice
+                b = await voice.synth(vo["engine"], vo.get("voice", ""), text, float(vo.get("speed") or 1.0),
+                                      VOICE_SAY_TIMEOUT)
+            return b
 
     async def _deliver(self, prev: asyncio.Task | None, seq: int, text: str, audio: asyncio.Task) -> None:
         if prev:
@@ -730,6 +747,12 @@ async def internal_look(request: web.Request) -> web.Response:
         "phone": "iPhone back camera (he is aiming the phone)",
         "phone-photo": "iPhone back camera, full photo (he is aiming the phone)"}.get(src, src) + "."
     hub.event("look", f"Claude looked ({'sharp photo' if sharp else 'video frame'}, {src})")
+    # Show the picture in the app's conversation, attached to the question it answers.
+    turn = hub.worker.turn
+    if turn and not turn.done.is_set():
+        lp = hub.last_pic if hub.last_pic and hub.last_pic.get("jpeg") is f[1] else {}
+        await turn.sink({"t": "image", "id": turn.id, "src": src, "sharp": sharp,
+                         "w": lp.get("w"), "h": lp.get("h"), "jpeg": base64.b64encode(f[1]).decode()})
     log.info("look sharp=%s: %s %d KB, %.0f ms", sharp, src, len(f[1]) // 1024, (time.time() - t0) * 1000)
     return web.Response(body=f[1], content_type="image/jpeg", headers={"X-SakuVision-Note": note})
 
