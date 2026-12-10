@@ -355,6 +355,12 @@ final class AppModel: ObservableObject {
     trimTranscript()
     let useFrame = settings.useCamera
     trace("ask frameInFlight=\(frameInFlight) useFrame=\(useFrame): \"\(text.prefix(80))\"")
+    // The frame grabbed when speech started can be seconds old (he may have pointed or
+    // turned since): send the newest one now, as he finishes asking.
+    if useFrame, let f = glasses.newestFrame() {
+      trace("fresh frame at ask \(f.0.count) bytes \(f.1)x\(f.2)")
+      server.send(["t": "frame", "jpeg": f.0.base64EncodedString(), "src": "glasses", "w": f.1, "h": f.2])
+    }
     if frameInFlight {
       // The wake-time frame is still on its way (camera just started): give it up to
       // 6.5 s (video frame, else a still photo) so the question is answered with the picture.

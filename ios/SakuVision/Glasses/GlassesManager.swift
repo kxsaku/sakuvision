@@ -38,7 +38,7 @@ final class GlassesManager: ObservableObject {
 
   /// Camera stream settings: medium (504x896) at 7 fps over Bluetooth Classic is the
   /// combination one user ran for 10 min without errors (issue #376).
-  var streamResolution: StreamingResolution = .medium
+  var streamResolution: StreamingResolution = .high  // build 7 medium raw = 360x640, too small to read
   var streamFrameRate: UInt = 7
 
   let decoder = FrameDecoder()
@@ -466,6 +466,12 @@ final class GlassesManager: ObservableObject {
     onLog?(String(format: "photo ready in %.2f s (%d B original, %d B sent, %dx%d)", Date().timeIntervalSince(t0),
                   data.count, jpeg.count, Int(size.width), Int(size.height)))
     return (jpeg, Int(size.width), Int(size.height))
+  }
+
+  /// The newest streamed frame if it is at most `maxAge` seconds old (no waiting).
+  func newestFrame(maxAge: Double = 0.6) -> (Data, Int, Int)? {
+    guard Date().timeIntervalSince(decoder.latestAt) <= maxAge else { return nil }
+    return decoder.latestJPEG(maxSide: 1280, quality: 0.75)
   }
 
   /// Stop the camera after `seconds` of no use (camera LED + glasses battery).
