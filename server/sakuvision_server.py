@@ -639,6 +639,17 @@ def pronounce(text: str) -> str:
         text = rx.sub(lambda m: f"{m.group(1)} {units[m.group(2)]}", text)
     # CamelCase product names not in the list: "SakuFoo" -> "Saku Foo"
     text = re.sub(r"\bSaku([A-Z][a-z]+)", r"Saku \1", text)
+    # Phonon drops its pitch at a single "?" (sounds like a statement); "??" makes it rise
+    # (measured Dec 10: -5 st -> +3 st at the end). Yes/no questions only: what/why/how...
+    # questions naturally fall in speech.
+    def _q(m: re.Match) -> str:
+        words = re.findall(r"[a-z']+", m.group(1).lower())
+        while words and words[0] in ("okay", "ok", "so", "well", "and", "but", "sir", "then", "now", "um", "oh", "ah", "right", "alright"):
+            words.pop(0)
+        if words and words[0] in ("what", "where", "when", "why", "who", "whom", "whose", "which", "how"):
+            return m.group(0)
+        return m.group(1) + "??"
+    text = re.sub(r"([^?!]*?)\?(?![?!])", _q, text)
     return text
 
 
