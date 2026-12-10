@@ -818,7 +818,18 @@ final class AppModel: ObservableObject {
     for command in [c.togglePlayPauseCommand, c.playCommand, c.pauseCommand] {
       command.isEnabled = true
       command.addTarget { [weak self] _ in
-        Task { @MainActor in self?.wake() }
+        Task { @MainActor in
+          guard let self else { return }
+          // Switching hi-fi <-> glasses mic makes iOS send "pause" (like headphones unplugged);
+          // build 18 took that for a tap and cancelled the follow-up listening. Ignore it.
+          let since = Date().timeIntervalSince(AudioSessionController.shared.lastSwitchAt)
+          if since < 3 {
+            self.trace(String(format: "remote command ignored (%.1f s after an audio switch)", since))
+            return
+          }
+          self.trace("remote command -> tap")
+          self.wake()
+        }
         return .success
       }
     }
