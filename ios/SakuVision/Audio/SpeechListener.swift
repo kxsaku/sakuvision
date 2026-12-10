@@ -55,8 +55,10 @@ final class SpeechListener: ObservableObject {
       forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
     ) { [weak self] _ in
       Task { @MainActor in
-        self?.onLog?("audio engine configuration changed: restarting microphone")
-        self?.routeChanged()
+        // Only when iOS actually stopped the engine; a running engine needs nothing.
+        guard let self, self.shouldRun, !self.engine.isRunning else { return }
+        self.onLog?("audio engine stopped by iOS (configuration change): restarting microphone")
+        self.routeChanged()
       }
     }
   }

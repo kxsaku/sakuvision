@@ -13,6 +13,11 @@ final class AudioSessionController {
   /// Fired after an interruption ends or the route changes, so listeners can restart.
   var onRouteOrInterruptionChange: (() -> Void)?
   private(set) var usingGlassesMic = false
+  /// Input port of the last route we reacted to. Route-change notifications also fire for
+  /// our own category/activation calls and for engine starts; reacting to those restarted the
+  /// microphone in a loop (build 13: once a second), so only a real input change counts.
+  private var lastInputUID: String?
+  private var activated = false
 
   private init() {
     let nc = NotificationCenter.default
@@ -21,6 +26,7 @@ final class AudioSessionController {
       let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
       Task { @MainActor in
         if raw == AVAudioSession.InterruptionType.ended.rawValue {
+          self?.activated = false
           self?.prepare()
           self?.onRouteOrInterruptionChange?()
         }
@@ -29,13 +35,18 @@ final class AudioSessionController {
     nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) {
       [weak self] _ in
       Task { @MainActor in
-        self?.refreshRouteState()
-        self?.onRouteOrInterruptionChange?()
+        guard let self else { return }
+        self.refreshRouteState()
+        let uid = AVAudioSession.sharedInstance().currentRoute.inputs.first?.uid
+        guard uid != self.lastInputUID else { return }
+        self.lastInputUID = uid
+        self.onRouteOrInterruptionChange?()
       }
     }
     nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) {
       [weak self] _ in
       Task { @MainActor in
+        self?.activated = false
         self?.prepare()
         self?.onRouteOrInterruptionChange?()
       }
@@ -46,16 +57,25 @@ final class AudioSessionController {
   @discardableResult
   func prepare() -> Bool {
     let s = AVAudioSession.sharedInstance()
+    let options: AVAudioSession.CategoryOptions = [.allowBluetoothHFP, .defaultToSpeaker, .duckOthers]
     do {
-      try s.setCategory(
-        .playAndRecord, mode: .voiceChat,
-        options: [.allowBluetoothHFP, .defaultToSpeaker, .duckOthers])
-      try s.setPreferredIOBufferDuration(0.02)
-      try s.setActive(true)
-      if let hfp = s.availableInputs?.first(where: { $0.portType == .bluetoothHFP }) {
+      // Only touch what is not already set: each call makes iOS re-announce the route.
+      if s.category != .playAndRecord || s.mode != .voiceChat || s.categoryOptions != options {
+        try s.setCategory(.playAndRecord, mode: .voiceChat, options: options)
+        try s.setPreferredIOBufferDuration(0.02)
+        activated = false
+      }
+      if !activated {
+        try s.setActive(true)
+        activated = true
+      }
+      if let hfp = s.availableInputs?.first(where: { $0.portType == .bluetoothHFP }),
+        s.preferredInput?.uid != hfp.uid
+      {
         try? s.setPreferredInput(hfp)
       }
       refreshRouteState()
+      if lastInputUID == nil { lastInputUID = s.currentRoute.inputs.first?.uid }
       return true
     } catch {
       NSLog("[SakuVision] audio session error: \(error.localizedDescription)")
