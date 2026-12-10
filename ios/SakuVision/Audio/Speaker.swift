@@ -146,14 +146,32 @@ final class Speaker: NSObject, ObservableObject {
     halt()
     needsPreroll = Date().timeIntervalSince(lastOutputEnd) > 1.5
     answerID = id
+    gated = false
     spokenText = ""
     pending.removeAll()
     nextSeq = 0
     answerDone = false
   }
 
+  /// Hi-fi switch before an answer starts playing (AudioSessionController.enterSpeakMode).
+  var beforeSpeaking: ((@escaping () -> Void) -> Void)?
+  private var gated = false
+
   private func drain() {
     guard !busy, pending[nextSeq] != nil else { return }
+    if !isSpeaking, !gated, let gate = beforeSpeaking {
+      gated = true
+      busy = true
+      let id = answerID
+      gate { [weak self] in
+        guard let self else { return }
+        self.busy = false
+        guard self.answerID == id else { return }
+        self.needsPreroll = true        // the new Bluetooth link needs waking up
+        self.drain()
+      }
+      return
+    }
     if needsPreroll {
       needsPreroll = false
       if let p = try? AVAudioPlayer(data: Speaker.silence, fileTypeHint: AVFileType.wav.rawValue) {

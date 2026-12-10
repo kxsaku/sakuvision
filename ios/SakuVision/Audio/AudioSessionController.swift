@@ -1,8 +1,13 @@
 import AVFoundation
+import UIKit
 
-/// One shared audio session for the whole app: record from the glasses' Bluetooth HFP
-/// microphone, play speech back through the glasses. Voice-chat mode turns on echo
-/// cancellation so the assistant doesn't hear itself.
+/// One shared audio session for the whole app, in one of two profiles:
+/// - listen: record from the glasses' Bluetooth HFP microphone. HFP is the phone-call link, so
+///   while it is up EVERYTHING on the glasses sounds like a call.
+/// - speak (build 17, Brandon Dec 10): while Claude talks, Bluetooth A2DP (hi-fi output; the mic
+///   falls back to the iPhone's own, which still hears "stop"). Meta docs: HFP and A2DP are
+///   mutually exclusive, and only HFP gives the glasses' mic.
+/// The engine keeps running across the switch (route change -> listener rebuilds its tap).
 ///
 /// DAT note (microphones-and-speakers doc): configure HFP *before* starting a camera
 /// stream, and let the route settle first. `GlassesManager` waits for `prepare()`.
@@ -18,6 +23,16 @@ final class AudioSessionController {
   /// microphone in a loop (build 13: once a second), so only a real input change counts.
   private var lastInputUID: String?
   private var activated = false
+
+  enum Profile { case listen, speak }
+  private(set) var profile: Profile = .listen
+  /// Settings: hi-fi while Claude talks.
+  var hiFiEnabled = true
+  /// Set if switching back to the glasses mic failed with the phone locked: no more switching
+  /// in the background this run (being deaf is worse than call-quality audio).
+  var hiFiBlockedInBackground = false
+  private(set) var lastSwitchAt = Date.distantPast
+  var onLog: ((String) -> Void)?
 
   private init() {
     let nc = NotificationCenter.default
@@ -57,11 +72,17 @@ final class AudioSessionController {
   @discardableResult
   func prepare() -> Bool {
     let s = AVAudioSession.sharedInstance()
-    let options: AVAudioSession.CategoryOptions = [.allowBluetoothHFP, .defaultToSpeaker, .duckOthers]
+    // listen: no ducking (his music plays normally while it only waits for "Hey Claude");
+    // speak: other audio dips while Claude talks.
+    let speak = profile == .speak
+    let options: AVAudioSession.CategoryOptions = speak
+      ? [.allowBluetoothA2DP, .defaultToSpeaker, .duckOthers]
+      : [.allowBluetoothHFP, .defaultToSpeaker, .mixWithOthers]
+    let mode: AVAudioSession.Mode = speak ? .default : .voiceChat
     do {
       // Only touch what is not already set: each call makes iOS re-announce the route.
-      if s.category != .playAndRecord || s.mode != .voiceChat || s.categoryOptions != options {
-        try s.setCategory(.playAndRecord, mode: .voiceChat, options: options)
+      if s.category != .playAndRecord || s.mode != mode || s.categoryOptions != options {
+        try s.setCategory(.playAndRecord, mode: mode, options: options)
         try s.setPreferredIOBufferDuration(0.02)
         activated = false
       }
@@ -69,7 +90,7 @@ final class AudioSessionController {
         try s.setActive(true)
         activated = true
       }
-      if let hfp = s.availableInputs?.first(where: { $0.portType == .bluetoothHFP }),
+      if !speak, let hfp = s.availableInputs?.first(where: { $0.portType == .bluetoothHFP }),
         s.preferredInput?.uid != hfp.uid
       {
         try? s.setPreferredInput(hfp)
@@ -81,6 +102,40 @@ final class AudioSessionController {
       NSLog("[SakuVision] audio session error: \(error.localizedDescription)")
       return false
     }
+  }
+
+  /// Before Claude's answer plays: switch to hi-fi and wait (max 2 s) for the A2DP link.
+  /// Calls `done` right away when there is nothing to switch (no glasses, setting off).
+  func enterSpeakMode(done: @escaping () -> Void) {
+    let bg = UIApplication.shared.applicationState == .background
+    guard hiFiEnabled, profile == .listen, usingGlassesMic, !(bg && hiFiBlockedInBackground) else {
+      done()
+      return
+    }
+    profile = .speak
+    lastSwitchAt = Date()
+    let t0 = Date()
+    prepare()
+    Task { @MainActor in
+      for _ in 0..<20 {
+        if AVAudioSession.sharedInstance().currentRoute.outputs.contains(where: { $0.portType == .bluetoothA2DP }) {
+          break
+        }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+      }
+      let outs = AVAudioSession.sharedInstance().currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ",")
+      self.onLog?(String(format: "hi-fi voice: out=[%@] after %.2f s", outs, Date().timeIntervalSince(t0)))
+      done()
+    }
+  }
+
+  /// After the answer (or when interrupted): back to the glasses mic.
+  func enterListenMode() {
+    guard profile == .speak else { return }
+    profile = .listen
+    lastSwitchAt = Date()
+    prepare()
+    onLog?("back to glasses mic")
   }
 
   private func refreshRouteState() {

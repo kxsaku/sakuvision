@@ -18,6 +18,12 @@ targets:
       - path: SakuVision
         excludes:
           - "**/Info.plist"
+      # Turn-detection model, downloaded by CI (not in git); a folder reference keeps the
+      # compiled .mlmodelc directory intact in the app bundle.
+      - path: Models/smart_turn.mlmodelc
+        type: folder
+        buildPhase: resources
+        optional: true
     dependencies:
       - package: MWDAT
         product: MWDATCore
@@ -32,7 +38,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.saku.sakuvision
         PRODUCT_NAME: SakuVision
         MARKETING_VERSION: "1.0.0"
-        CURRENT_PROJECT_VERSION: "16"
+        CURRENT_PROJECT_VERSION: "17"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         # Swift 5 language mode on purpose: the app is built blind (no Mac), and
         # minimal strict-concurrency checking turns Sendable diagnostics into warnings.

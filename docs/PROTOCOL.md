@@ -75,3 +75,15 @@ app log, connections; last 400 in memory) and accepts `{"t":"speak"|"ask","text"
 - Fillers (uh, um, erm, hmm; "er" is read as "uh"): the Phonon worker synthesizes each alone and reshapes it
   with Praat (praat-parselmouth in venv-phonon): -2 st, flattened, stretched to 0.40-0.52 s, 40 ms after the
   phrase before, 150 ms (or 0.42 s after "...") before the rest. "uh huh" / "mm-hmm" are left alone.
+
+## App build 17 (Dec 10 2026)
+- End of turn: Smart Turn v3.2 CoreML (BSD-2, aufklarer/Smart-Turn-v3.2-CoreML @75f0697, fetched + sha256-checked by
+  CI into ios/Models, not in git). After a pause (>=0.55 s): p>=0.85 -> done; p>=0.5 and pause>=silenceSeconds -> done;
+  else wait (recheck 0.35 s) up to maxWait 2.5 s (3.0 s after unfinished words). The model gets the turn only up to
+  0.2 s after the last loud sound (long silence biases it to "done", measured). Loudness check: still making sound
+  -> wait; hard limit counted from the last recognised word (noise can't stall it).
+- Listening chime (Chime.swift) through the session, on tap and the moment the wake word is heard.
+- Audio profiles: listen = playAndRecord/voiceChat/HFP (glasses mic, call quality, no ducking); speak =
+  playAndRecord/default/A2DP (hi-fi, iPhone mic for barge-in, others ducked). Switch before the first sentence
+  (waits <=2 s for A2DP), back on any non-speaking phase. If the mic cannot restart while locked within 8 s of a
+  switch, switching is disabled in the background for that run. Setting "Hi-fi voice in the glasses" (default on).

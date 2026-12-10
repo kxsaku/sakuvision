@@ -42,6 +42,27 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
+      - name: Fetch the turn-detection model (Smart Turn v3.2 CoreML, BSD-2-Clause)
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          R=75f069717f500947195fa1945c46ddb472559cff
+          B=https://huggingface.co/aufklarer/Smart-Turn-v3.2-CoreML/resolve/$R/smart_turn.mlmodelc
+          M=Models/smart_turn.mlmodelc
+          mkdir -p $M/analytics $M/weights
+          for f in analytics/coremldata.bin coremldata.bin model.mil weights/weight.bin; do
+            curl -sfL --retry 4 -o "$M/$f" "$B/$f"
+          done
+          cd $M
+          cat > ../sha256.txt <<'SUMS'
+          1646746d0029e78d26be065e62602d4f89e51013ec238b653adf7d7d21057f89  analytics/coremldata.bin
+          9245ac99889c9d738cba6c89da9e851fd16488bf8effbc15a109d06b401c9383  coremldata.bin
+          41a6d9ac0f7d01d738e56ecdf4435e55f139591541b7cf1a4dba6b9ce2f1c9ef  model.mil
+          b6295316741a0149e1fcab7cdf030e1b9bfb0eef778207accee91a2a9703a39c  weights/weight.bin
+          SUMS
+          sed -i '' 's/^ *//' ../sha256.txt
+          shasum -a 256 -c ../sha256.txt
+
       - name: Generate Xcode project
         working-directory: ios
         run: xcodegen generate

@@ -12,6 +12,9 @@ struct AppSettings: Codable, Equatable {
   /// (wake word always on). Optional so settings saved by older builds still decode.
   var backgroundMode: Bool? = nil
   var keepsRunning: Bool { backgroundMode ?? false }
+  /// Hi-fi Bluetooth (A2DP) while Claude talks; nil (older settings) = on.
+  var hiFiVoice: Bool? = nil
+  var usesHiFiVoice: Bool { hiFiVoice ?? true }
   /// Listen for the wake word all the time.
   var alwaysListening: Bool { wakeWordMode || keepsRunning }
   /// AVSpeechSynthesisVoice identifier; empty = best available en-US voice.

@@ -6,7 +6,9 @@ import UIKit
 /// On-device speech recognition from whatever input the audio session uses
 /// (the glasses' HFP mic when connected).
 ///
-/// - Endpointing: an utterance is final after `silenceSeconds` with no new words.
+/// - Endpointing (build 17): after a pause, Smart Turn (TurnDetector) judges from his voice
+///   whether he finished; if not, it keeps waiting (up to `maxWait`). A loudness check keeps
+///   it from ending while he is still making sound. Without the model: timers as before.
 /// - Never goes deaf: any error, any final result, or 50 s of runtime restarts the
 ///   recognizer while `shouldRun` is true.
 /// - The microphone (AVAudioEngine) keeps running between utterances; only the recognition
@@ -50,6 +52,11 @@ final class SpeechListener: ObservableObject {
   private var tapInstalled = false
   /// The request the always-running microphone tap feeds (read on the audio thread).
   private let sink = RequestSink()
+  /// The utterance's audio at 16 kHz for the turn model, and the "still making sound" check.
+  private let turnAudio = TurnAudio()
+  private var lastWordAt = Date()
+  /// Longest pause before he is taken to be done, whatever the model says.
+  var maxWait: Double = 2.5
 
   init() {
     // iOS stops the engine itself when the hardware format changes (e.g. glasses connect).
@@ -113,8 +120,10 @@ final class SpeechListener: ObservableObject {
     }
     if tapInstalled { input.removeTap(onBus: 0) }
     let sink = self.sink
+    let turnAudio = self.turnAudio
     input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
       sink.append(buffer)
+      turnAudio.append(buffer)
     }
     tapInstalled = true
     engine.prepare()
@@ -124,6 +133,12 @@ final class SpeechListener: ObservableObject {
       let bg = UIApplication.shared.applicationState == .background
       NSLog("[SakuVision] audio engine start failed: \(error.localizedDescription)")
       onLog?("audio engine start failed\(bg ? " (in background)" : ""): \(error.localizedDescription)")
+      let asc = AudioSessionController.shared
+      if bg, Date().timeIntervalSince(asc.lastSwitchAt) < 8, !asc.hiFiBlockedInBackground {
+        asc.hiFiBlockedInBackground = true
+        onLog?("hi-fi switching off while locked (the mic could not restart after it)")
+        asc.enterListenMode()
+      }
       input.removeTap(onBus: 0)
       tapInstalled = false
       scheduleRestart(after: 1)
@@ -170,6 +185,7 @@ final class SpeechListener: ObservableObject {
     heardSomething = false
     extendedPause = false
     partial = ""
+    turnAudio.reset()
     task = recognizer.recognitionTask(with: req) { [weak self] result, error in
       let text = result?.bestTranscription.formattedString
       let isFinal = result?.isFinal ?? false
@@ -228,27 +244,70 @@ final class SpeechListener: ObservableObject {
   }
 
   private func armSilenceTimer() {
+    lastWordAt = Date()
+    scheduleCheck(after: firstCheck)
+  }
+
+  /// First look after the last word. While a photo is being taken the app raises
+  /// silenceSeconds (the glasses mic drops out), so nothing ends before that.
+  private var firstCheck: Double { silenceSeconds > 1.4 ? silenceSeconds : min(0.55, silenceSeconds) }
+
+  private func scheduleCheck(after seconds: Double) {
     silenceWork?.cancel()
     let work = DispatchWorkItem { [weak self] in
-      Task { @MainActor in
-        guard let self else { return }
-        // A pause after an unfinished sentence ("Is", "Can you", "I think I'd prefer to") is him
-        // thinking, not done (Dec 10: those were sent as whole questions). Wait once more.
-        if !self.extendedPause, SpeechListener.looksUnfinished(self.partial) {
-          self.extendedPause = true
-          self.onLog?("pause after unfinished words, waiting longer: \"\(self.partial.suffix(40))\"")
-          let more = DispatchWorkItem { [weak self] in
-            Task { @MainActor in self?.finishUtterance() }
-          }
-          self.silenceWork = more
-          DispatchQueue.main.asyncAfter(deadline: .now() + 1.4, execute: more)
-          return
-        }
-        self.finishUtterance()
-      }
+      Task { @MainActor in self?.evaluateEnd() }
     }
     silenceWork = work
-    DispatchQueue.main.asyncAfter(deadline: .now() + silenceSeconds, execute: work)
+    DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, seconds), execute: work)
+  }
+
+  /// Is he done? Decided in steps so a thinking pause doesn't cut him off.
+  private func evaluateEnd() {
+    guard isRunning, heardSomething else { return }
+    let sinceWord = Date().timeIntervalSince(lastWordAt)
+    let sinceVoice = turnAudio.secondsSinceVoice()
+    let quiet = min(sinceWord, sinceVoice)
+    let unfinished = SpeechListener.looksUnfinished(partial)
+    let cap = max(unfinished ? maxWait + 0.5 : maxWait, silenceSeconds + 0.6)
+    // Background noise (TV, car) can look like "still making sound": words decide in the end.
+    if quiet >= cap || sinceWord >= cap + 1.0 {
+      onLog?(String(format: "end: %.1f s without words (limit)", sinceWord))
+      finishUtterance()
+      return
+    }
+    if sinceVoice < 0.25 {            // still making sound (words not transcribed yet)
+      scheduleCheck(after: 0.25)
+      return
+    }
+    if quiet < firstCheck {
+      scheduleCheck(after: firstCheck - quiet)
+      return
+    }
+    guard TurnDetector.shared.isReady else {
+      // Old behaviour: silenceSeconds, plus 1.4 s once after unfinished words.
+      if quiet >= silenceSeconds && !(unfinished && quiet < silenceSeconds + 1.4) {
+        finishUtterance()
+      } else {
+        scheduleCheck(after: 0.3)
+      }
+      return
+    }
+    let gen = taskGeneration
+    let wordMark = lastWordAt
+    let samples = turnAudio.snapshot()
+    TurnDetector.shared.probability(samples) { [weak self] p in
+      Task { @MainActor in
+        guard let self, gen == self.taskGeneration, self.isRunning, self.lastWordAt == wordMark else { return }
+        guard let p else {
+          if quiet >= self.silenceSeconds && !unfinished { self.finishUtterance() } else { self.scheduleCheck(after: 0.3) }
+          return
+        }
+        let done = !unfinished && (p >= 0.85 || (p >= 0.5 && quiet >= self.silenceSeconds))
+        self.onLog?(String(format: "turn p=%.2f after %.1f s%@ -> %@", p, quiet,
+                           unfinished ? " (unfinished words)" : "", done ? "done" : "waiting"))
+        if done { self.finishUtterance() } else { self.scheduleCheck(after: 0.35) }
+      }
+    }
   }
 
   /// Sentence obviously not finished: a lone word, or it ends on a word that needs more after it.

@@ -83,6 +83,8 @@ final class AppModel: ObservableObject {
 
   /// Accepting an utterance without a wake word until this time.
   private var armedUntil = Date.distantPast
+  /// The listening ping already played for the wake word in this utterance.
+  private var wakeChimed = false
   private var currentAskID: String?
   private var askSentAt = Date()
   private var watchdog: DispatchWorkItem?
@@ -133,6 +135,7 @@ final class AppModel: ObservableObject {
 
   private func applySettings() {
     listener.silenceSeconds = settings.silenceSeconds
+    AudioSessionController.shared.hiFiEnabled = settings.usesHiFiVoice
     speaker.configure(voiceIdentifier: settings.voiceIdentifier, rate: settings.speechRate)
     server.update(settings: settings)
     refreshListening()
@@ -281,7 +284,12 @@ final class AppModel: ObservableObject {
 
   private func wire() {
     speaker.onLog = { [weak self] in self?.trace($0) }
+    AudioSessionController.shared.onLog = { [weak self] in self?.trace($0) }
+    speaker.beforeSpeaking = { done in AudioSessionController.shared.enterSpeakMode(done: done) }
     listener.onLog = { [weak self] in self?.trace($0) }
+    TurnDetector.shared.preload { [weak self] msg in
+      Task { @MainActor in self?.trace(msg) }
+    }
     glasses.onLog = { [weak self] in self?.trace($0) }
     phoneCamera.onLog = { [weak self] in self?.trace($0) }
     glasses.onTrigger = { [weak self] trig in
@@ -330,6 +338,8 @@ final class AppModel: ObservableObject {
 
   private func set(_ p: Phase) {
     phase = p
+    // Hi-fi only while Claude talks; any other phase needs the glasses mic back.
+    if p != .speaking { AudioSessionController.shared.enterListenMode() }
     refreshListening()
     sendState()
   }
@@ -449,12 +459,19 @@ final class AppModel: ObservableObject {
     // No photos from words any more (build 15): Claude decides from the conversation and asks the
     // server, which sends takePhoto / grabFrame (see serverMessage).
     // Wake-word mode: start the camera as soon as the wake word is heard.
-    if settings.alwaysListening, phase == .idle, !frameSentForWake, AppModel.stripWakeWord(text) != nil {
-      sendFrameEarly()
+    if settings.alwaysListening, phase == .idle, AppModel.stripWakeWord(text) != nil {
+      // Ping the moment the wake word is heard, even mid-sentence, so he knows it's listening.
+      if !wakeChimed {
+        wakeChimed = true
+        earcon()
+      }
+      if !frameSentForWake { sendFrameEarly() }
     }
   }
 
   private func utterance(_ raw: String) {
+    let chimed = wakeChimed
+    wakeChimed = false
     var text = raw
     let armed = Date() < armedUntil || phase == .listening
     if !armed {
@@ -462,7 +479,7 @@ final class AppModel: ObservableObject {
       text = stripped
       if text.isEmpty {
         // Just "hey claude": arm and wait for the question.
-        earcon()
+        if !chimed { earcon() }
         if !frameSentForWake { sendFrameEarly() }
         arm(for: 10)
         return
@@ -776,8 +793,8 @@ final class AppModel: ObservableObject {
   // MARK: - Feedback and fallback triggers
 
   private func earcon() {
-    // Short system "begin" tone.
-    AudioServicesPlaySystemSound(1113)
+    // Played through our own audio session (system sounds are muted while the mic records).
+    Chime.shared.play()
   }
 
   /// Fallback trigger: when no DAT session holds the touchpad, a tap on the glasses acts
