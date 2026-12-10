@@ -616,6 +616,8 @@ async def on_start(app: web.Application) -> None:
 async def on_stop(app: web.Application) -> None:
     app["hk"].cancel()
     await hub.worker.stop()
+    if voice.http and not voice.http.closed:
+        await voice.http.close()
 
 
 def main() -> None:
