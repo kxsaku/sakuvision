@@ -61,6 +61,12 @@ struct SettingsView: View {
               Text("\(v.name) (\(qualityName(v.quality)))").tag(v.identifier)
             }
           }
+          .onChange(of: draft.voiceIdentifier) { _, id in
+            model.speaker.preview(voiceIdentifier: id, rate: draft.speechRate)
+          }
+          Button("Play sample") {
+            model.speaker.preview(voiceIdentifier: draft.voiceIdentifier, rate: draft.speechRate)
+          }
           LabeledSlider(
             title: "Speed",
             value: Binding(get: { Double(draft.speechRate) }, set: { draft.speechRate = Float($0) }),

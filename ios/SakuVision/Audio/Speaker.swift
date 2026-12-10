@@ -71,6 +71,16 @@ final class Speaker: NSObject, ObservableObject {
     finishIfIdle()
   }
 
+  /// Settings screen: play a short sample in a given voice, cutting off any earlier sample.
+  func preview(voiceIdentifier: String, rate: Float) {
+    reset(for: "preview-\(UUID().uuidString)")
+    let u = AVSpeechUtterance(string: "Hi, I'm your SakuVision voice. This is how I'll sound in your glasses.")
+    u.voice = voiceIdentifier.isEmpty ? Speaker.bestVoice() : AVSpeechSynthesisVoice(identifier: voiceIdentifier)
+    u.rate = max(AVSpeechUtteranceMinimumSpeechRate, min(rate, AVSpeechUtteranceMaximumSpeechRate))
+    u.prefersAssistiveTechnologySettings = false
+    synth.speak(u)
+  }
+
   /// Speak something local (errors, status) as its own answer.
   func sayLocal(_ text: String) {
     let id = "local-\(UUID().uuidString)"
