@@ -35,13 +35,19 @@ struct SettingsView: View {
 
         Section {
           Toggle("Always listen for \"Hey Claude\"", isOn: $draft.wakeWordMode)
-          Toggle("Attach what the glasses see", isOn: $draft.useCamera)
+          Toggle("Attach what the camera sees", isOn: $draft.useCamera)
+          Picker("Camera", selection: Binding(
+            get: { draft.usesPhoneCamera ? "phone" : "glasses" },
+            set: { draft.cameraSource = $0 })) {
+            Text("Glasses").tag("glasses")
+            Text("iPhone back camera").tag("phone")
+          }
           Toggle("Talking over an answer stops it", isOn: $draft.voiceBargeIn)
         } header: {
           Text("Behaviour")
         } footer: {
           Text(
-            "Off: double-tap the glasses (or press the capture button) to talk. On: the glasses microphone stays open, which switches glasses audio to call quality."
+            "Off: double-tap the glasses (or press the capture button) to talk. On: the glasses microphone stays open, which switches glasses audio to call quality. The iPhone camera works only while SakuVision is on screen."
           )
         }
 

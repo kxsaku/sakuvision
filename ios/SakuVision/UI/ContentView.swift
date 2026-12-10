@@ -6,12 +6,14 @@ struct ContentView: View {
   @EnvironmentObject var server: ServerLink
   @EnvironmentObject var glasses: GlassesManager
   @EnvironmentObject var listener: SpeechListener
+  @EnvironmentObject var phoneCam: PhoneCamera
   @State private var showSettings = false
 
   var body: some View {
     NavigationStack {
       VStack(spacing: 0) {
         statusPanel
+        toolsBar
         Divider().opacity(0.3)
         transcriptView
         talkButton
@@ -40,7 +42,12 @@ struct ContentView: View {
       if let b = glasses.battery {
         StatusRow(label: "Glasses battery", value: "\(b)%", good: b > 20)
       }
-      StatusRow(label: "Camera", value: cameraText, good: glasses.cameraPermission == .granted)
+      if model.settings.usesPhoneCamera {
+        StatusRow(label: "Camera", value: phoneCam.running ? "iPhone camera on" : "iPhone camera off",
+                  good: phoneCam.running)
+      } else {
+        StatusRow(label: "Camera", value: cameraText, good: glasses.cameraPermission == .granted)
+      }
       if let days = model.profileDaysLeft {
         StatusRow(label: "App signature", value: days <= 0 ? "Expires today" : "\(days) days left", good: days >= 2)
       }
@@ -97,6 +104,67 @@ struct ContentView: View {
     case .denied?: return "Not allowed in Meta AI"
     default: return "Not checked yet"
     }
+  }
+
+  // MARK: - Mode, camera, quick questions
+
+  private var toolsBar: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      HStack(spacing: 10) {
+        Menu {
+          Picker("Mode", selection: Binding(get: { model.settings.mode }, set: { model.setMode($0) })) {
+            ForEach(model.modes) { m in Text(m.name).tag(m.id) }
+          }
+        } label: {
+          HStack(spacing: 6) {
+            Text("Mode").foregroundStyle(.secondary)
+            Text(model.currentMode?.name ?? "General").foregroundStyle(.white)
+            Image(systemName: "chevron.up.chevron.down").font(.caption2).foregroundStyle(.secondary)
+          }
+          .font(.subheadline.weight(.medium))
+          .padding(.horizontal, 12)
+          .padding(.vertical, 8)
+          .background(Capsule().fill(Color(white: 0.14)))
+        }
+        .disabled(model.modes.isEmpty)
+        Spacer(minLength: 0)
+        Picker("Camera", selection: Binding(
+          get: { model.settings.usesPhoneCamera ? "phone" : "glasses" },
+          set: { model.setCameraSource($0) })) {
+          Text("Glasses").tag("glasses")
+          Text("iPhone").tag("phone")
+        }
+        .pickerStyle(.segmented)
+        .frame(width: 170)
+      }
+      if model.settings.usesPhoneCamera && model.settings.useCamera {
+        CameraPreview(session: model.phoneCamera.session)
+          .frame(height: 210)
+          .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+          .overlay(alignment: .bottomLeading) {
+            if let err = phoneCam.lastError {
+              Text(err).font(.footnote).padding(8).foregroundStyle(.orange)
+            }
+          }
+      }
+      if let quick = model.currentMode?.quick, !quick.isEmpty {
+        ScrollView(.horizontal, showsIndicators: false) {
+          HStack(spacing: 8) {
+            ForEach(quick, id: \.self) { q in
+              Button(q) { model.quickAsk(q) }
+                .font(.footnote.weight(.medium))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(Capsule().strokeBorder(Color.white.opacity(0.18)))
+                .foregroundStyle(.white)
+                .buttonStyle(.plain)
+            }
+          }
+        }
+      }
+    }
+    .padding(.horizontal, 16)
+    .padding(.bottom, 12)
   }
 
   // MARK: - Transcript

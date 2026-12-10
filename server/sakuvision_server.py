@@ -23,6 +23,7 @@ import secrets
 import signal
 import time
 import uuid
+from collections import deque
 from pathlib import Path
 
 from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
@@ -46,6 +47,10 @@ VOICE_SAY_TIMEOUT = 8.0       # per sentence; past this the phone speaks it with
 VOICE_COLD_TIMEOUT = 240.0
 VOICE_SLOW = {"ming"}         # slower than real time on the GTX 1060: wait for it instead of falling back
 VOICE_SLOW_TIMEOUT = 60.0    # preview / select may have to load a model first
+# Expert modes (Mechanic, HVAC, ...): extra instructions sent with each question in that mode.
+MODES: list[dict] = json.loads((HERE / "modes.json").read_text())
+MODE_BY_ID = {m["id"]: m for m in MODES}
+DASH_HTML = HERE / "dashboard.html"
 
 log = logging.getLogger("sakuvision")
 
@@ -470,9 +475,50 @@ class Hub:
         self.device: dict = {}
         self.glasses: dict = {}
         self.stats: list[dict] = []
+        self.frame_src = ""
+        self.app: dict = {}                 # phone app state (phase, camera source, mode, voice)
+        self.phone: web.WebSocketResponse | None = None   # the client that said hello as the app
+        self.last_pic: dict | None = None   # newest picture, kept for the dashboard
+        self.last_mode = "general"
+        self.events: deque[dict] = deque(maxlen=400)
+        self.dash: set[web.WebSocketResponse] = set()
+
+    def event(self, kind: str, text: str, **extra) -> None:
+        """Activity log for the PC dashboard (kept in memory, pushed live)."""
+        e = {"at": time.time(), "kind": kind, "text": text[:2000], **extra}
+        self.events.append(e)
+        for d in list(self.dash):
+            if not d.closed:
+                asyncio.create_task(_safe_send(d, {"t": "event", "e": e}))
+
+    def phone_ws(self) -> web.WebSocketResponse | None:
+        p = self.phone
+        return p if p is not None and not p.closed else None
+
+
+async def _safe_send(ws: web.WebSocketResponse, msg: dict) -> None:
+    try:
+        await ws.send_json(msg)
+    except Exception:
+        pass
 
 
 hub = Hub()
+
+
+def compose(text: str, mode_id: str | None, src: str) -> str:
+    """Prefix the question with the expert mode and where the picture came from."""
+    mode = MODE_BY_ID.get(mode_id or "general") or MODE_BY_ID["general"]
+    head: list[str] = []
+    if mode["prompt"]:
+        head.append(f"[{mode['name']} mode: {mode['prompt']}]")
+    elif hub.last_mode != "general":
+        head.append("[General mode again: the earlier specialist mode is off.]")
+    hub.last_mode = mode["id"]
+    if src.startswith("phone"):
+        head.append("[This picture is from his iPhone's back camera (he is holding the phone and "
+                    "aiming it), not from the glasses.]")
+    return ("\n".join(head) + "\n" + text) if head else text
 
 
 def allowed(request: web.Request) -> bool:
@@ -483,7 +529,8 @@ def allowed(request: web.Request) -> bool:
     if not any(ip in n for n in ALLOWED_NETS):
         return False
     auth = request.headers.get("Authorization", "")
-    tok = auth[7:] if auth.startswith("Bearer ") else request.query.get("token", "")
+    tok = (auth[7:] if auth.startswith("Bearer ") else
+           request.query.get("token", "") or request.cookies.get("sv_token", ""))
     return hmac.compare_digest(tok.encode(), TOKEN.encode())
 
 
@@ -515,16 +562,12 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
     hub.last_seen = time.time()
     log.info("client connected %s (%d)", request.remote, len(hub.clients))
 
-    async def sink(msg: dict) -> None:
-        if not ws.closed:
-            await ws.send_json(msg)
-        if msg["t"] in ("done", "error"):
-            hub.stats.append({k: msg.get(k) for k in ("t", "firstMs", "ms")} | {"at": int(time.time())})
-            hub.stats[:] = hub.stats[-50:]
+    sink = make_sink(ws)
+    hub.event("conn", f"client connected ({request.remote})")
 
     if not hub.worker.alive():
         await hub.worker.start()
-    await ws.send_json({"t": "ready", "session": hub.worker.session_id, "model": MODEL})
+    await ws.send_json({"t": "ready", "session": hub.worker.session_id, "model": MODEL, "modes": MODES})
     try:
         async for m in ws:
             if m.type != WSMsgType.TEXT:
@@ -538,16 +581,26 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
             if t == "frame" and j.get("jpeg"):
                 try:
                     hub.frame = (time.time(), base64.b64decode(j["jpeg"]))
+                    hub.frame_src = str(j.get("src") or "glasses")
+                    hub.last_pic = {"at": time.time(), "jpeg": hub.frame[1], "src": hub.frame_src,
+                                    "w": j.get("w"), "h": j.get("h")}
+                    hub.event("pic", f"picture from {hub.frame_src} {j.get('w')}x{j.get('h')} "
+                              f"({len(hub.frame[1]) // 1024} KB)")
                 except ValueError:
                     pass
             elif t == "ask":
                 tid = j.get("id") or uuid.uuid4().hex
                 jpeg = None
+                src = ""
                 if j.get("useFrame") and hub.frame and time.time() - hub.frame[0] < FRAME_MAX_AGE:
                     jpeg = hub.frame[1]
+                    src = hub.frame_src
                     hub.frame = None      # used once; never leak into a later question
+                text = (j.get("text") or "").strip()
+                mode = j.get("mode") or "general"
+                hub.event("ask", text, mode=mode, pic=src or None)
                 try:
-                    await hub.worker.ask(tid, (j.get("text") or "").strip(), jpeg, sink, j.get("voice"))
+                    await hub.worker.ask(tid, compose(text, mode, src), jpeg, sink, j.get("voice"))
                 except Exception as e:
                     log.exception("ask failed")
                     await sink({"t": "error", "id": tid, "text": "I couldn't reach my brain process. Try again."})
@@ -555,13 +608,19 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
                 await hub.worker.cancel(j.get("id", ""))
             elif t == "hello":
                 hub.device = {k: j.get(k) for k in ("app", "build", "device", "profileExpires")}
+                hub.phone = ws
                 log.info("hello %s", hub.device)
+                hub.event("conn", f"phone app {j.get('app')} build {j.get('build')} said hello")
             elif t == "log":
                 log.info("app[%s]: %s", j.get("phase", "?"), str(j.get("msg", ""))[:300])
+                hub.event("app", str(j.get("msg", ""))[:300])
             elif t == "state":
                 hub.glasses = j.get("glasses") or {}
+                hub.app = j.get("app") or {}
             elif t == "ping":
                 await ws.send_json({"t": "pong"})
+            elif t == "modes":
+                await ws.send_json({"t": "modes", "modes": MODES})
             elif t == "voices":
                 v = await voice.get("/voices")
                 await sink({"t": "voices", "ok": v is not None, "engines": (v or {}).get("engines", []),
@@ -585,7 +644,133 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
                 asyncio.create_task(_preview(j))
     finally:
         hub.clients.discard(ws)
+        if hub.phone is ws:
+            hub.phone = None
         log.info("client gone (%d)", len(hub.clients))
+        hub.event("conn", f"client disconnected ({len(hub.clients)} left)")
+    return ws
+
+
+def make_sink(ws: web.WebSocketResponse | None):
+    """Sends a turn's messages to one client (if any) and mirrors the result to the dashboard."""
+    async def sink(msg: dict) -> None:
+        if ws is not None and not ws.closed:
+            await ws.send_json(msg)
+        t = msg["t"]
+        if t in ("done", "error"):
+            hub.stats.append({k: msg.get(k) for k in ("t", "firstMs", "ms")} | {"at": int(time.time())})
+            hub.stats[:] = hub.stats[-50:]
+            if t == "done":
+                hub.event("answer", msg.get("text") or "(no spoken text)", ms=msg.get("ms"),
+                          firstMs=msg.get("firstMs"))
+            else:
+                hub.event("error", msg.get("text") or "")
+        elif t == "working":
+            hub.event("tool", msg.get("what") or "tool")
+    return sink
+
+
+# ── PC dashboard ───────────────────────────────────────────────────────────
+def status() -> dict:
+    h_pic = hub.last_pic
+    return {
+        "claude": {"alive": hub.worker.alive(), "model": MODEL, "session": hub.worker.session_id,
+                   "contextTokens": hub.worker.context_tokens, "limit": hub.worker.limit_until,
+                   "busy": bool(hub.worker.turn and not hub.worker.turn.done.is_set())},
+        "phone": {"connected": hub.phone_ws() is not None, "clients": len(hub.clients),
+                  "lastSeenAgoS": int(time.time() - hub.last_seen) if hub.last_seen else None,
+                  **hub.device, **hub.app},
+        "glasses": hub.glasses,
+        "pic": {k: h_pic[k] for k in ("at", "src", "w", "h")} if h_pic else None,
+        "recent": hub.stats[-10:],
+        "modes": [{"id": m["id"], "name": m["name"]} for m in MODES],
+    }
+
+
+async def dash_page(request: web.Request) -> web.StreamResponse:
+    if not allowed(request):
+        return web.Response(status=401, text="SakuVision dashboard: open the link that includes ?token=")
+    if request.query.get("token"):
+        # keep the token in an HttpOnly cookie and drop it from the address bar
+        r = web.HTTPFound("/dash")
+        r.set_cookie("sv_token", request.query["token"], httponly=True, samesite="Strict",
+                     max_age=180 * 86400, path="/")
+        raise r
+    return web.Response(text=DASH_HTML.read_text(), content_type="text/html",
+                        headers={"Cache-Control": "no-store", "X-Frame-Options": "DENY"})
+
+
+async def dash_pic(request: web.Request) -> web.Response:
+    if not allowed(request):
+        return web.Response(status=401)
+    if not hub.last_pic:
+        return web.Response(status=404)
+    return web.Response(body=hub.last_pic["jpeg"], content_type="image/jpeg",
+                        headers={"Cache-Control": "no-store"})
+
+
+async def pc_speak(text: str) -> str | None:
+    """Speak text on the glasses with the phone's current voice. Returns an error or None."""
+    ph = hub.phone_ws()
+    if not ph:
+        return "The phone app is not connected."
+    vo = hub.app.get("voice") if isinstance(hub.app.get("voice"), dict) else None
+    msg = {"t": "announce", "id": "pc-" + uuid.uuid4().hex[:12], "text": text}
+    if vo and vo.get("engine"):
+        b = await voice.synth(vo["engine"], vo.get("voice", ""), text, float(vo.get("speed") or 1.0),
+                              VOICE_SLOW_TIMEOUT if vo["engine"] in VOICE_SLOW else VOICE_COLD_TIMEOUT)
+        if b:
+            msg |= {"audio": base64.b64encode(b).decode(), "fmt": "mp3"}
+    await ph.send_json(msg)
+    hub.event("pc", f"spoken on glasses: {text}")
+    return None
+
+
+async def pc_ask(text: str) -> None:
+    """A question typed on the PC: answered by the same Claude, spoken on the glasses if the
+    phone is connected (otherwise shown on the dashboard only)."""
+    tid = "pc-" + uuid.uuid4().hex[:12]
+    ph = hub.phone_ws()
+    vo = hub.app.get("voice") if ph and isinstance(hub.app.get("voice"), dict) else None
+    if ph:
+        await ph.send_json({"t": "remoteAsk", "id": tid, "text": text})
+    hub.event("ask", text, mode=hub.app.get("expertMode") or "general", fromPC=True)
+    await hub.worker.ask(tid, compose("(Typed by Brandon on his PC, not spoken.) " + text,
+                                      hub.app.get("expertMode"), ""), None, make_sink(ph), vo)
+
+
+async def dash_ws(request: web.Request) -> web.StreamResponse:
+    if not allowed(request):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    ws = web.WebSocketResponse(heartbeat=30)
+    await ws.prepare(request)
+    hub.dash.add(ws)
+    log.info("dashboard connected %s", request.remote)
+    try:
+        await ws.send_json({"t": "hello", "status": status(), "events": list(hub.events)})
+        async for m in ws:
+            if m.type != WSMsgType.TEXT:
+                continue
+            try:
+                j = json.loads(m.data)
+            except ValueError:
+                continue
+            t, text = j.get("t"), str(j.get("text") or "").strip()[:2000]
+            if t == "status":
+                await ws.send_json({"t": "status", "status": status()})
+            elif t == "speak" and text:
+                err = await pc_speak(text)
+                await ws.send_json({"t": "result", "ok": err is None, "text": err or "Sent to the glasses."})
+            elif t == "ask" and text:
+                try:
+                    await pc_ask(text)
+                    await ws.send_json({"t": "result", "ok": True, "text": "Asked. The answer appears below"
+                                        + (" and is spoken on the glasses." if hub.phone_ws() else ".")})
+                except Exception as e:
+                    log.exception("pc ask failed")
+                    await ws.send_json({"t": "result", "ok": False, "text": f"Ask failed: {e}"})
+    finally:
+        hub.dash.discard(ws)
     return ws
 
 
@@ -628,6 +813,9 @@ def main() -> None:
     app = web.Application(client_max_size=16 * 1024 * 1024)
     app.router.add_get("/health", health)
     app.router.add_get("/ws", ws_handler)
+    app.router.add_get("/dash", dash_page)
+    app.router.add_get("/dash/ws", dash_ws)
+    app.router.add_get("/dash/pic", dash_pic)
     app.on_startup.append(on_start)
     app.on_cleanup.append(on_stop)
     web.run_app(app, host="0.0.0.0", port=PORT, access_log=None, print=None)

@@ -33,6 +33,13 @@ final class AppModel: ObservableObject {
     let running: Bool
   }
 
+  /// An expert mode from the server (modes.json): extra instructions + suggested questions.
+  struct ExpertMode: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let quick: [String]
+  }
+
   struct Line: Identifiable {
     let id = UUID()
     let fromUser: Bool
@@ -54,11 +61,14 @@ final class AppModel: ObservableObject {
   @Published private(set) var voiceEngines: [VoiceEngine] = []
   /// Shown under the voice pickers ("Loading Ming...", errors).
   @Published private(set) var voiceStatus = ""
+  /// Expert modes (Mechanic, HVAC, ...), sent by the server on connect.
+  @Published private(set) var modes: [ExpertMode] = []
   private var previewReq = ""
   private var selectedEngine = ""
 
   let server: ServerLink
   let glasses = GlassesManager()
+  let phoneCamera = PhoneCamera()
   let listener = SpeechListener()
   let speaker = Speaker()
 
@@ -118,6 +128,57 @@ final class AppModel: ObservableObject {
     server.update(settings: settings)
     refreshListening()
     selectEngineIfNeeded()
+    applyCameraSource()
+  }
+
+  /// The iPhone camera runs only while it is the chosen camera (and the app is on screen).
+  private func applyCameraSource() {
+    guard started else { return }
+    if settings.useCamera && settings.usesPhoneCamera {
+      glasses.stopCamera()
+      phoneCamera.start()
+    } else if phoneCamera.running {
+      phoneCamera.stop()
+    }
+  }
+
+  func setCameraSource(_ src: String) {
+    guard (settings.cameraSource ?? "glasses") != src else { return }
+    trace("camera source -> \(src)")
+    settings.cameraSource = src
+  }
+
+  func setMode(_ id: String) {
+    guard settings.mode != id else { return }
+    trace("mode -> \(id)")
+    settings.expertMode = id
+  }
+
+  var currentMode: ExpertMode? { modes.first { $0.id == settings.mode } }
+
+  /// A suggested question tapped on screen: always with a full photo.
+  func quickAsk(_ text: String) {
+    if phase == .speaking || phase == .thinking { interrupt() }
+    earcon()
+    ask(text, forcePhoto: true)
+  }
+
+  // MARK: - Camera (glasses or iPhone)
+
+  private var cameraLabel: String { settings.usesPhoneCamera ? "phone" : "glasses" }
+
+  private func cameraFrame() async -> (Data, Int, Int)? {
+    if settings.usesPhoneCamera { return await phoneCamera.captureFrame() }
+    return await glasses.captureFrame()
+  }
+
+  private func cameraPhoto(timeout: Double) async -> (Data, Int, Int)? {
+    if settings.usesPhoneCamera { return await phoneCamera.capturePhotoJPEG(timeout: timeout) }
+    return await glasses.capturePhotoJPEG(timeout: timeout)
+  }
+
+  private func cameraNewest(maxAge: Double) -> (Data, Int, Int)? {
+    settings.usesPhoneCamera ? phoneCamera.newestFrame(maxAge: maxAge) : glasses.newestFrame(maxAge: maxAge)
   }
 
   /// Keep the chosen engine loaded on the server (it unloads every other engine).
@@ -171,6 +232,7 @@ final class AppModel: ObservableObject {
     speaker.onLog = { [weak self] in self?.trace($0) }
     listener.onLog = { [weak self] in self?.trace($0) }
     glasses.onLog = { [weak self] in self?.trace($0) }
+    phoneCamera.onLog = { [weak self] in self?.trace($0) }
     glasses.onTrigger = { [weak self] trig in
       self?.trace("trigger \(trig)")
       self?.wake()
@@ -263,12 +325,13 @@ final class AppModel: ObservableObject {
     let started = Date()
     Task {
       defer { frameInFlight = false }
-      guard let frame = await glasses.captureFrame() else { return }
+      let src = cameraLabel
+      guard let frame = await cameraFrame() else { return }
       // never replace a sharper photo that was sent meanwhile
       guard lastPhotoAt < started else { return }
-      trace("frame sent \(frame.0.count) bytes")
+      trace("frame sent (\(src)) \(frame.0.count) bytes")
       server.send([
-        "t": "frame", "jpeg": frame.0.base64EncodedString(), "src": "glasses", "w": frame.1, "h": frame.2,
+        "t": "frame", "jpeg": frame.0.base64EncodedString(), "src": src, "w": frame.1, "h": frame.2,
       ])
     }
   }
@@ -282,18 +345,20 @@ final class AppModel: ObservableObject {
     trace("photo: taking (\(reason))")
     // Taking the photo briefly interrupts the glasses mic; don't treat that gap as the end of
     // his sentence (it cut him off mid-sentence in build 9).
-    listener.silenceSeconds = settings.silenceSeconds + 1.5
+    let phone = settings.usesPhoneCamera
+    if !phone { listener.silenceSeconds = settings.silenceSeconds + 1.5 }
     Task { @MainActor in
       defer {
         photoInFlight = false
         listener.silenceSeconds = settings.silenceSeconds
       }
       // Photos took 2-7 s in the Dec 10 test; 5 s was too short.
-      guard let p = await glasses.capturePhotoJPEG(timeout: 9) else { return }
+      guard let p = await cameraPhoto(timeout: 9) else { return }
       lastPhotoAt = Date()
       photoUnused = true
-      server.send(["t": "frame", "jpeg": p.0.base64EncodedString(), "src": "photo", "w": p.1, "h": p.2])
-      trace("photo sent \(p.0.count) bytes \(p.1)x\(p.2)")
+      server.send(["t": "frame", "jpeg": p.0.base64EncodedString(), "src": phone ? "phone-photo" : "photo",
+                   "w": p.1, "h": p.2])
+      trace("photo sent (\(phone ? "phone" : "glasses")) \(p.0.count) bytes \(p.1)x\(p.2)")
     }
   }
 
@@ -406,7 +471,7 @@ final class AppModel: ObservableObject {
 
   // MARK: - Ask / answer
 
-  func ask(_ text: String) {
+  func ask(_ text: String, forcePhoto: Bool = false) {
     guard server.isConnected else {
       speaker.sayLocal("I can't reach the server.")
       set(.idle)
@@ -420,8 +485,8 @@ final class AppModel: ObservableObject {
     trimTranscript()
     let useFrame = settings.useCamera
     trace("ask frameInFlight=\(frameInFlight) photoInFlight=\(photoInFlight) useFrame=\(useFrame): \"\(text.prefix(80))\"")
-    if useFrame, !photoInFlight, !photoUnused, AppModel.wantsPhoto(text) {
-      takePhoto("asked to look (final words)")
+    if useFrame, !photoInFlight, !photoUnused, forcePhoto || AppModel.wantsPhoto(text) {
+      takePhoto(forcePhoto ? "quick question" : "asked to look (final words)")
     }
     Task { @MainActor [weak self] in
       // Wait for the photo (up to 8 s: he asked to look, so a sharp picture is worth it)
@@ -436,15 +501,17 @@ final class AppModel: ObservableObject {
         if self.photoUnused && photoAge < 10 {
           self.photoUnused = false
           self.trace(String(format: "ask uses photo (%.1f s old)", photoAge))
-        } else if let f = self.glasses.newestFrame(maxAge: 5) {
+        } else if let f = self.cameraNewest(maxAge: 5) {
           // no photo: the newest video frame, taken as he finishes asking
-          self.trace("ask uses video frame \(f.0.count) bytes \(f.1)x\(f.2)")
-          self.server.send(["t": "frame", "jpeg": f.0.base64EncodedString(), "src": "glasses", "w": f.1, "h": f.2])
+          self.trace("ask uses \(self.cameraLabel) video frame \(f.0.count) bytes \(f.1)x\(f.2)")
+          self.server.send(["t": "frame", "jpeg": f.0.base64EncodedString(), "src": self.cameraLabel,
+                            "w": f.1, "h": f.2])
         } else {
           self.trace("ask has no picture")
         }
       }
-      self.server.send(["t": "ask", "id": id, "text": text, "useFrame": useFrame, "voice": self.voicePayload])
+      self.server.send(["t": "ask", "id": id, "text": text, "useFrame": useFrame, "voice": self.voicePayload,
+                        "mode": self.settings.mode])
     }
     frameSentForWake = false
     armedUntil = .distantPast
@@ -479,6 +546,37 @@ final class AppModel: ObservableObject {
     guard let t = m["t"] as? String else { return }
     let id = m["id"] as? String
     switch t {
+    case "ready", "modes":
+      if let list = m["modes"] as? [[String: Any]] {
+        modes = list.compactMap { d in
+          guard let mid = d["id"] as? String else { return nil }
+          return ExpertMode(id: mid, name: (d["name"] as? String) ?? mid, quick: (d["quick"] as? [String]) ?? [])
+        }
+        if !modes.contains(where: { $0.id == settings.mode }) && !modes.isEmpty { settings.expertMode = nil }
+      }
+    case "announce":
+      // A message typed on the PC dashboard: spoken right away, interrupting whatever is playing.
+      guard let id, let text = m["text"] as? String else { return }
+      interrupt()
+      currentAskID = id
+      transcript.append(Line(fromUser: false, text: "From your PC: " + text))
+      trimTranscript()
+      trace("announce from PC: \"\(text.prefix(60))\"")
+      set(.speaking)
+      speaker.enqueue(id: id, seq: 0, text: text, audio: (m["audio"] as? String).flatMap { Data(base64Encoded: $0) })
+      speaker.markDone(id: id)
+    case "remoteAsk":
+      // A question typed on the PC dashboard: its answer arrives like a spoken question's.
+      guard let id, let text = m["text"] as? String else { return }
+      if phase == .speaking || phase == .thinking { interrupt() }
+      currentAskID = id
+      askSentAt = Date()
+      transcript.append(Line(fromUser: true, text: "(PC) " + text))
+      trimTranscript()
+      trace("question from PC: \"\(text.prefix(60))\"")
+      armedUntil = .distantPast
+      set(.thinking)
+      startWatchdog(seconds: 20)
     case "say":
       guard let id, id == currentAskID, let text = m["text"] as? String else {
         trace("say dropped (id mismatch: got \(id ?? "nil"), current \(currentAskID ?? "nil"))")
@@ -555,7 +653,7 @@ final class AppModel: ObservableObject {
   }
 
   private func followUp() {
-    glasses.scheduleCameraStop(after: settings.cameraIdleSeconds)
+    if !settings.usesPhoneCamera { glasses.scheduleCameraStop(after: settings.cameraIdleSeconds) }
     armedUntil = Date().addingTimeInterval(settings.followUpSeconds)
     listener.reset()
     set(settings.followUpSeconds > 0 ? .listening : .idle)  // follow-up without a new tap
@@ -586,6 +684,11 @@ final class AppModel: ObservableObject {
         "glassesMic": AudioSessionController.shared.usingGlassesMic,
         "profileDaysLeft": profileDaysLeft.map { $0 as Any } ?? NSNull(),
         "background": UIApplication.shared.applicationState == .background,
+        "camera": settings.usesPhoneCamera ? "phone" : "glasses",
+        "phoneCameraRunning": phoneCamera.running,
+        "expertMode": settings.mode,
+        "voice": voicePayload,
+        "build": Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?",
       ],
     ])
   }

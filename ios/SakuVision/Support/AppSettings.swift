@@ -27,8 +27,16 @@ struct AppSettings: Codable, Equatable {
   var cameraIdleSeconds: Double = 20
   /// After an answer, keep listening this long for a follow-up without a new tap.
   var followUpSeconds: Double = 8
-  /// Attach a glasses camera frame to every question.
+  /// Attach a camera picture to every question.
   var useCamera: Bool = true
+  /// Which camera: "glasses" (default) or "phone" (the iPhone's back camera). Optional so
+  /// settings saved by older builds still decode.
+  var cameraSource: String? = nil
+  /// Expert mode id from the server ("general", "mechanic", ...); nil = general.
+  var expertMode: String? = nil
+
+  var usesPhoneCamera: Bool { cameraSource == "phone" }
+  var mode: String { expertMode ?? "general" }
   /// Talking over an answer stops it.
   var voiceBargeIn: Bool = true
 

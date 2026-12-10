@@ -21,6 +21,7 @@ struct SakuVisionApp: App {
         .environmentObject(model.server)
         .environmentObject(model.glasses)
         .environmentObject(model.listener)
+        .environmentObject(model.phoneCamera)
         .onAppear { model.start() }
         // Callback from the Meta AI app after registration / permission prompts.
         .onOpenURL { url in model.glasses.handle(url: url) }

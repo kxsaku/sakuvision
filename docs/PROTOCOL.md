@@ -14,17 +14,20 @@ One WebSocket between the iPhone app and the server on docker-host.
 | t | fields | meaning |
 |---|---|---|
 | `hello` | `app` (version), `build`, `device`, `profileExpires` (ISO-8601 or null) | first message after connect |
-| `frame` | `jpeg` (base64), `src` (`glasses`/`phone`), `w`, `h` | newest camera frame. Server keeps only the latest one, in memory. Send at wake time (and while listening, at most 1/s). |
-| `ask` | `id` (uuid), `text`, `useFrame` (bool) | a finished utterance. If `useFrame` and the latest frame is < 15 s old, it is attached as an image. |
+| `frame` | `jpeg` (base64), `src` (`glasses`, `photo` = glasses still, `phone`, `phone-photo`), `w`, `h` | newest camera frame. Server keeps only the latest one, in memory. Send at wake time (and while listening, at most 1/s). |
+| `ask` | `id` (uuid), `text`, `useFrame` (bool), `voice` {`engine`,`voice`,`speed`} or null, `mode` (expert mode id) | a finished utterance. If `useFrame` and the latest frame is < 15 s old, it is attached as an image. The mode's instructions (server/modes.json) and an iPhone-camera note are prefixed to the text. |
 | `cancel` | `id` | user barged in / tapped stop. Server interrupts the running answer. |
 | `state` | `glasses` {`connected`,`registered`,`battery`,`streaming`,`thermal`}, `app` {`listening`,`mode`} | telemetry, send on change and every 60 s. Used for alerts. |
 | `ping` | — | keepalive every 20 s. |
+| `modes` | — | asks for the expert mode list again (also sent in `ready`). |
 
 ## Server → client
 
 | t | fields | meaning |
 |---|---|---|
-| `ready` | `session`, `model` | handshake reply. |
+| `ready` | `session`, `model`, `modes` [{`id`,`name`,`prompt`,`quick`[]}] | handshake reply. |
+| `announce` | `id`, `text`, `audio`?/`fmt` | text typed on the PC dashboard: speak it now (interrupts). |
+| `remoteAsk` | `id`, `text` | a question typed on the PC dashboard; its `say`/`done` follow with this `id`. |
 | `say` | `id`, `seq`, `text` | one sentence, plain text, ready for TTS. `seq` starts at 0. Speak in `seq` order as they arrive (stream, don't wait for `done`). |
 | `delta` | `id`, `text` | raw streamed text, for the on-screen transcript only. |
 | `working` | `id`, `what` | Claude started a tool (e.g. "Checking Plex"). App may show a spinner / soft earcon. |
@@ -39,3 +42,9 @@ One WebSocket between the iPhone app and the server on docker-host.
   network change / app foreground. Never give up.
 - The app must never wait forever for an answer: if no `say`/`working` within 20 s of `ask`,
   it speaks "No answer from the server" and returns to idle.
+
+## PC dashboard
+`GET /dash?token=<token>` (same token, same Tailscale/localhost limit) sets an HttpOnly cookie and
+redirects to `/dash`. `/dash/ws` streams status + the activity log (asks, answers, tools, pictures,
+app log, connections; last 400 in memory) and accepts `{"t":"speak"|"ask","text":...}`.
+`/dash/pic` is the newest picture the app sent.

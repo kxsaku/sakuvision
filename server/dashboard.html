@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SakuVision</title>
+<style>
+  :root {
+    --bg: oklch(16% 0.01 260);
+    --panel: oklch(20% 0.012 260);
+    --line: oklch(28% 0.012 260);
+    --text: oklch(94% 0.005 260);
+    --muted: oklch(68% 0.01 260);
+    --faint: oklch(52% 0.01 260);
+    --accent: oklch(72% 0.13 250);
+    --good: oklch(74% 0.14 155);
+    --warn: oklch(78% 0.14 75);
+    --bad: oklch(68% 0.17 25);
+    --radius: 10px;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { display: flex; align-items: center; gap: 14px; padding: 16px 24px;
+    border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--bg); z-index: 2; }
+  header h1 { font-size: 16px; font-weight: 650; letter-spacing: .01em; margin: 0; }
+  .pill { font-size: 12px; padding: 3px 10px; border-radius: 99px; border: 1px solid var(--line); color: var(--muted); }
+  .pill.ok { color: var(--good); border-color: color-mix(in oklch, var(--good) 40%, transparent); }
+  .pill.bad { color: var(--bad); border-color: color-mix(in oklch, var(--bad) 40%, transparent); }
+  main { display: grid; grid-template-columns: 340px minmax(0, 1fr); gap: 20px; padding: 20px 24px;
+    max-width: 1400px; margin: 0 auto; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } main > section:last-child { order: -1; } }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; }
+  .card + .card { margin-top: 14px; }
+  .card h2 { font-size: 11px; font-weight: 650; text-transform: uppercase; letter-spacing: .08em;
+    color: var(--faint); margin: 0 0 10px; }
+  dl { display: grid; grid-template-columns: 110px 1fr; gap: 6px 10px; margin: 0; }
+  dt { color: var(--muted); }
+  dd { margin: 0; overflow-wrap: anywhere; }
+  .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 7px;
+    vertical-align: 1px; background: var(--faint); }
+  .dot.ok { background: var(--good); } .dot.warn { background: var(--warn); } .dot.bad { background: var(--bad); }
+  #pic { width: 100%; border-radius: 6px; display: block; background: oklch(12% 0.01 260); }
+  #pic:not([src]) { display: none; }
+  #pic { max-height: 340px; object-fit: contain; }
+  #picmeta { color: var(--faint); font-size: 12px; margin-top: 6px; }
+  textarea { width: 100%; min-height: 74px; resize: vertical; background: var(--bg); color: var(--text);
+    border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; font: inherit; }
+  textarea:focus { outline: none; border-color: var(--accent); }
+  .row { display: flex; gap: 10px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
+  button { font: inherit; font-weight: 600; border-radius: 8px; padding: 8px 14px; cursor: pointer;
+    border: 1px solid var(--line); background: transparent; color: var(--text);
+    transition: background-color .15s ease, border-color .15s ease; }
+  button:hover { border-color: var(--muted); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: oklch(18% 0.02 250); }
+  button.primary:hover { background: color-mix(in oklch, var(--accent) 88%, white); }
+  button:disabled { opacity: .5; cursor: default; }
+  #result { color: var(--muted); font-size: 13px; }
+  #result.bad { color: var(--bad); }
+  .filters { display: flex; gap: 6px; margin-bottom: 10px; }
+  .filters button { padding: 4px 12px; font-size: 12px; font-weight: 600; color: var(--muted); }
+  .filters button.on { color: var(--text); border-color: var(--accent); }
+  #log { display: flex; flex-direction: column; gap: 2px; max-height: calc(100vh - 330px); min-height: 300px;
+    overflow-y: auto; }
+  .ev { display: grid; grid-template-columns: 70px 92px minmax(0, 1fr); gap: 10px; padding: 7px 4px;
+    border-bottom: 1px solid color-mix(in oklch, var(--line) 60%, transparent); }
+  .ev time { color: var(--faint); font-variant-numeric: tabular-nums; font-size: 12px; padding-top: 1px; }
+  .ev .k { font-size: 12px; font-weight: 650; color: var(--muted); padding-top: 1px; }
+  .ev .t { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .ev.ask .k { color: var(--accent); } .ev.ask .t { font-weight: 550; }
+  .ev.answer .k { color: var(--good); }
+  .ev.error .k, .ev.error .t { color: var(--bad); }
+  .ev.app .t, .ev.conn .t, .ev.pic .t, .ev.tool .t { color: var(--muted); font-size: 13px; }
+  .ev .sub { color: var(--faint); font-size: 12px; margin-left: 6px; }
+  .empty { color: var(--faint); padding: 20px 4px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>SakuVision</h1>
+  <span id="link" class="pill">Connecting</span>
+  <span id="busy" class="pill" hidden>Answering</span>
+</header>
+<main>
+  <section>
+    <div class="card">
+      <h2>Claude</h2>
+      <dl id="claude"></dl>
+    </div>
+    <div class="card">
+      <h2>Phone</h2>
+      <dl id="phone"></dl>
+    </div>
+    <div class="card">
+      <h2>Glasses</h2>
+      <dl id="glasses"></dl>
+    </div>
+    <div class="card">
+      <h2>Last picture</h2>
+      <img id="pic" alt="Last picture">
+      <div id="picmeta">No picture yet</div>
+    </div>
+  </section>
+  <section>
+    <div class="card">
+      <h2>Send to the glasses</h2>
+      <textarea id="msg" placeholder="Type a message. Ctrl+Enter asks Claude."></textarea>
+      <div class="row">
+        <button class="primary" id="askBtn" title="Claude answers; the answer is spoken in the glasses">Ask Claude</button>
+        <button id="speakBtn" title="Speaks exactly this text in the glasses">Speak on glasses</button>
+        <span id="result"></span>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Activity</h2>
+      <div class="filters">
+        <button data-f="talk" class="on">Conversation</button>
+        <button data-f="all">Everything</button>
+        <button data-f="app">App log</button>
+      </div>
+      <div id="log"><div class="empty">Nothing yet.</div></div>
+    </div>
+  </section>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const TALK = new Set(["ask", "answer", "error", "pc", "tool"]);
+const LABEL = { ask: "You", answer: "Claude", error: "Error", pc: "PC", tool: "Tool", pic: "Picture",
+  app: "App", conn: "Connection" };
+let events = [], filter = "talk", ws = null, lastPicAt = 0, modeNames = {};
+
+function row(dl, pairs) {
+  dl.replaceChildren();
+  for (const [k, v, state] of pairs) {
+    const dt = document.createElement("dt"); dt.textContent = k;
+    const dd = document.createElement("dd");
+    if (state) { const d = document.createElement("span"); d.className = "dot " + state; dd.append(d); }
+    dd.append(String(v ?? "-"));
+    dl.append(dt, dd);
+  }
+}
+function ago(s) {
+  if (s == null) return "never";
+  if (s < 60) return s + " s ago";
+  if (s < 3600) return Math.round(s / 60) + " min ago";
+  return Math.round(s / 3600) + " h ago";
+}
+function voiceName(v) {
+  if (v === undefined) return "-";
+  if (!v || !v.engine) return "iPhone voice";
+  return v.engine + (v.voice ? " / " + v.voice : "") + (v.speed && v.speed !== 1 ? " at " + v.speed + "x" : "");
+}
+function renderStatus(s) {
+  const c = s.claude, p = s.phone, g = s.glasses || {};
+  $("busy").hidden = !c.busy;
+  row($("claude"), [
+    ["Worker", c.alive ? "Running" : "Stopped", c.alive ? "ok" : "bad"],
+    ["Model", c.model],
+    ["Context", c.contextTokens ? Math.round(c.contextTokens / 1000) + "k tokens" : "-"],
+    ...(c.limit ? [["Limit", c.limit, "bad"]] : []),
+  ]);
+  s.modes.forEach((m) => { modeNames[m.id] = m.name; });
+  const modeName = (s.modes.find((m) => m.id === p.expertMode) || {}).name || "General";
+  row($("phone"), [
+    ["App", p.connected ? "Connected" : "Not connected", p.connected ? "ok" : "bad"],
+    ["Build", p.build ?? "-"],
+    ["State", p.phase ?? "-"],
+    ["Last seen", ago(p.lastSeenAgoS)],
+    ["Camera", p.camera === undefined ? "-" : p.camera === "phone" ? "iPhone camera" : "Glasses"],
+    ["Mode", modeName],
+    ["Voice", voiceName(p.voice)],
+    ["Signature", p.profileDaysLeft != null ? p.profileDaysLeft + " days left" : "-",
+      p.profileDaysLeft != null && p.profileDaysLeft < 2 ? "warn" : ""],
+  ]);
+  row($("glasses"), [
+    ["Status", g.connected ? "Connected" : "Not connected", g.connected ? "ok" : "warn"],
+    ["Battery", g.battery != null ? g.battery + "%" : "-",
+      g.battery != null ? (g.battery > 20 ? "ok" : "warn") : ""],
+    ["Session", g.session ?? "-"],
+    ["Camera", g.streaming ? "Streaming" : "Off"],
+    ...(g.error ? [["Last error", g.error, "warn"]] : []),
+  ]);
+  if (s.pic && s.pic.at !== lastPicAt) {
+    lastPicAt = s.pic.at;
+    $("pic").src = "/dash/pic?ts=" + lastPicAt;
+    const src = { glasses: "glasses video", photo: "glasses photo", phone: "iPhone video",
+      "phone-photo": "iPhone photo" }[s.pic.src] || s.pic.src;
+    $("picmeta").textContent = `${src}, ${s.pic.w}x${s.pic.h}, ${new Date(s.pic.at * 1000).toLocaleTimeString()}`;
+  }
+}
+function shown(e) {
+  if (filter === "all") return true;
+  if (filter === "app") return e.kind === "app" || e.kind === "conn" || e.kind === "pic";
+  return TALK.has(e.kind);
+}
+function evNode(e) {
+  const d = document.createElement("div"); d.className = "ev " + e.kind;
+  const t = document.createElement("time");
+  t.textContent = new Date(e.at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
+  const k = document.createElement("span"); k.className = "k";
+  k.textContent = e.kind === "ask" && e.fromPC ? "You (PC)" : LABEL[e.kind] || e.kind;
+  const x = document.createElement("span"); x.className = "t"; x.textContent = e.text;
+  const sub = [];
+  if (e.kind === "ask" && e.mode && e.mode !== "general") sub.push((modeNames[e.mode] || e.mode) + " mode");
+  if (e.kind === "ask" && e.pic) sub.push("with " + (e.pic.startsWith("phone") ? "iPhone" : "glasses") + " picture");
+  if (e.kind === "answer" && e.ms) sub.push((e.firstMs / 1000).toFixed(1) + " s to first word, " + (e.ms / 1000).toFixed(1) + " s total");
+  if (sub.length) { const s = document.createElement("span"); s.className = "sub"; s.textContent = sub.join(", "); x.append(s); }
+  d.append(t, k, x);
+  return d;
+}
+function renderLog() {
+  const log = $("log");
+  const list = events.filter(shown).slice(-300).reverse();
+  log.replaceChildren(...(list.length ? list.map(evNode) : [Object.assign(document.createElement("div"),
+    { className: "empty", textContent: "Nothing yet." })]));
+}
+function addEvent(e) {
+  events.push(e);
+  if (events.length > 600) events = events.slice(-400);
+  if (!shown(e)) return;
+  const log = $("log");
+  if (log.querySelector(".empty")) log.replaceChildren();
+  log.prepend(evNode(e));
+}
+function connect() {
+  ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/dash/ws");
+  ws.onopen = () => { $("link").textContent = "Live"; $("link").className = "pill ok"; };
+  ws.onclose = () => {
+    $("link").textContent = "Reconnecting"; $("link").className = "pill bad";
+    setTimeout(connect, 2000);
+  };
+  ws.onmessage = (m) => {
+    const j = JSON.parse(m.data);
+    if (j.t === "hello") { renderStatus(j.status); events = j.events; renderLog(); }
+    else if (j.t === "status") renderStatus(j.status);
+    else if (j.t === "event") addEvent(j.e);
+    else if (j.t === "result") {
+      $("result").textContent = j.text; $("result").className = j.ok ? "" : "bad";
+      $("askBtn").disabled = $("speakBtn").disabled = false;
+      if (j.ok) $("msg").value = "";
+    }
+  };
+}
+function send(t) {
+  const text = $("msg").value.trim();
+  if (!text || !ws || ws.readyState !== 1) return;
+  $("askBtn").disabled = $("speakBtn").disabled = true;
+  $("result").textContent = t === "ask" ? "Asking..." : "Sending..."; $("result").className = "";
+  ws.send(JSON.stringify({ t, text }));
+}
+$("askBtn").onclick = () => send("ask");
+$("speakBtn").onclick = () => send("speak");
+$("msg").addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send("ask"); } });
+document.querySelectorAll(".filters button").forEach((b) => b.onclick = () => {
+  filter = b.dataset.f;
+  document.querySelectorAll(".filters button").forEach((x) => x.classList.toggle("on", x === b));
+  renderLog();
+});
+setInterval(() => { if (ws && ws.readyState === 1) ws.send('{"t":"status"}'); }, 3000);
+connect();
+</script>
+</body>
+</html>
