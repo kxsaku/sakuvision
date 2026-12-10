@@ -22,6 +22,7 @@ import re
 import secrets
 import signal
 import time
+import sys
 import uuid
 from collections import deque
 from pathlib import Path
@@ -35,7 +36,11 @@ PORT = int(os.environ.get("SAKUVISION_PORT", "18790"))
 MODEL = os.environ.get("SAKUVISION_MODEL", "claude-sonnet-5-5")
 CLAUDE_BIN = os.environ.get("SAKUVISION_CLAUDE", "claude")
 CLAUDE_CWD = os.environ.get("SAKUVISION_CWD", str(Path.home()))
-FRAME_MAX_AGE = 15.0          # seconds a frame stays attachable
+FRAME_MAX_AGE = 15.0          # seconds a frame stays usable by the look tool
+# Claude never gets a picture with a question. It calls this tool (an MCP server) when the
+# conversation shows Brandon wants it to look (Dec 10 2026: "I didn't ask you to look at my camera").
+CAMERA_MCP = HERE / "camera_mcp.py"
+PHOTO_TIMEOUT = 9.0           # sharp=true: wait this long for the glasses still photo
 ROTATE_HOUR = 4               # local hour for nightly fresh session
 ROTATE_TOKENS = 600_000       # rotate early if the context gets this big
 ALLOWED_NETS = [ipaddress.ip_network(n) for n in
@@ -292,7 +297,10 @@ class Worker:
                 "--include-partial-messages", "--model", MODEL,
                 "--permission-mode", "auto",
                 "--settings", str(HERE / "voice-settings.json"),
-                "--append-system-prompt", (HERE / "voice-prompt.md").read_text()]
+                "--append-system-prompt", (HERE / "voice-prompt.md").read_text(),
+                "--mcp-config", json.dumps({"mcpServers": {"sakuvision": {
+                    "command": sys.executable, "args": [str(CAMERA_MCP)],
+                    "env": {"SAKUVISION_STATE": str(STATE), "SAKUVISION_PORT": str(PORT)}}}})]
         if resume:
             args += ["--resume", resume]
             self.session_id = resume
@@ -476,6 +484,8 @@ class Hub:
         self.glasses: dict = {}
         self.stats: list[dict] = []
         self.frame_src = ""
+        self.frame_event = asyncio.Event()   # set whenever a picture arrives (look tool waits on it)
+        self.ask_at = 0.0                    # when the current question arrived
         self.app: dict = {}                 # phone app state (phase, camera source, mode, voice)
         self.phone: web.WebSocketResponse | None = None   # the client that said hello as the app
         self.last_pic: dict | None = None   # newest picture, kept for the dashboard
@@ -584,23 +594,20 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
                     hub.frame_src = str(j.get("src") or "glasses")
                     hub.last_pic = {"at": time.time(), "jpeg": hub.frame[1], "src": hub.frame_src,
                                     "w": j.get("w"), "h": j.get("h")}
+                    hub.frame_event.set()
                     hub.event("pic", f"picture from {hub.frame_src} {j.get('w')}x{j.get('h')} "
-                              f"({len(hub.frame[1]) // 1024} KB)")
+                              f"({len(hub.frame[1]) // 1024} KB), held for the look tool")
                 except ValueError:
                     pass
             elif t == "ask":
                 tid = j.get("id") or uuid.uuid4().hex
-                jpeg = None
-                src = ""
-                if j.get("useFrame") and hub.frame and time.time() - hub.frame[0] < FRAME_MAX_AGE:
-                    jpeg = hub.frame[1]
-                    src = hub.frame_src
-                    hub.frame = None      # used once; never leak into a later question
+                # No picture goes to Claude with the question; it calls the look tool if needed.
+                hub.ask_at = time.time()
                 text = (j.get("text") or "").strip()
                 mode = j.get("mode") or "general"
-                hub.event("ask", text, mode=mode, pic=src or None)
+                hub.event("ask", text, mode=mode)
                 try:
-                    await hub.worker.ask(tid, compose(text, mode, src), jpeg, sink, j.get("voice"))
+                    await hub.worker.ask(tid, compose(text, mode, ""), None, sink, j.get("voice"))
                 except Exception as e:
                     log.exception("ask failed")
                     await sink({"t": "error", "id": tid, "text": "I couldn't reach my brain process. Try again."})
@@ -668,6 +675,63 @@ def make_sink(ws: web.WebSocketResponse | None):
         elif t == "working":
             hub.event("tool", msg.get("what") or "tool")
     return sink
+
+
+# ── look tool (camera_mcp.py calls this) ─────────────────────────────────
+def phone_build() -> int:
+    try:
+        return int(hub.device.get("build") or hub.app.get("build") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+async def wait_picture(after: float, timeout: float, photo: bool) -> bool:
+    """Wait for a picture newer than `after` (a still photo if `photo`)."""
+    end = time.time() + timeout
+    while time.time() < end:
+        f = hub.frame
+        if f and f[0] > after and (not photo or hub.frame_src in ("photo", "phone-photo")):
+            return True
+        hub.frame_event.clear()
+        try:
+            await asyncio.wait_for(hub.frame_event.wait(), max(0.05, end - time.time()))
+        except asyncio.TimeoutError:
+            break
+    f = hub.frame
+    return bool(f and f[0] > after and (not photo or hub.frame_src in ("photo", "phone-photo")))
+
+
+async def internal_look(request: web.Request) -> web.Response:
+    if not allowed(request) or not (request.remote or "").startswith("127."):
+        return web.Response(status=401)
+    sharp = request.query.get("sharp") == "1"
+    ph = hub.phone_ws()
+    t0 = time.time()
+    # Build 15+ answers takePhoto / grabFrame; older builds already uploaded a frame per question.
+    if ph is not None and phone_build() >= 15:
+        if sharp:
+            await _safe_send(ph, {"t": "takePhoto"})
+            if not await wait_picture(t0, PHOTO_TIMEOUT, photo=True):
+                log.info("look: no still photo after %.0f s, falling back to the video frame", PHOTO_TIMEOUT)
+        elif not (hub.frame and hub.frame[0] >= max(hub.ask_at - 2, t0 - 2)):
+            await _safe_send(ph, {"t": "grabFrame"})
+            await wait_picture(t0, 3.0, photo=False)
+    f = hub.frame
+    fresh_after = max(hub.ask_at - FRAME_MAX_AGE, t0 - FRAME_MAX_AGE)
+    if not f or f[0] < fresh_after:
+        why = ("the app is closed or the phone is locked, so the camera isn't sending"
+               if hub.app.get("background") else "no recent picture from the camera")
+        hub.event("look", f"Claude looked: nothing to show ({why})")
+        log.info("look sharp=%s: no picture (%s)", sharp, why)
+        return web.Response(status=404, text=f"No picture available: {why}. Tell him in one short sentence.")
+    src = hub.frame_src
+    note = f"Taken {time.time() - f[0]:.0f} s ago from the " + {
+        "glasses": "glasses video", "photo": "glasses (full photo)",
+        "phone": "iPhone back camera (he is aiming the phone)",
+        "phone-photo": "iPhone back camera, full photo (he is aiming the phone)"}.get(src, src) + "."
+    hub.event("look", f"Claude looked ({'sharp photo' if sharp else 'video frame'}, {src})")
+    log.info("look sharp=%s: %s %d KB, %.0f ms", sharp, src, len(f[1]) // 1024, (time.time() - t0) * 1000)
+    return web.Response(body=f[1], content_type="image/jpeg", headers={"X-SakuVision-Note": note})
 
 
 # ── PC dashboard ───────────────────────────────────────────────────────────
@@ -816,6 +880,7 @@ def main() -> None:
     app.router.add_get("/dash", dash_page)
     app.router.add_get("/dash/ws", dash_ws)
     app.router.add_get("/dash/pic", dash_pic)
+    app.router.add_get("/internal/look", internal_look)
     app.on_startup.append(on_start)
     app.on_cleanup.append(on_stop)
     web.run_app(app, host="0.0.0.0", port=PORT, access_log=None, print=None)

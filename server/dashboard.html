@@ -125,8 +125,8 @@
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
-const TALK = new Set(["ask", "answer", "error", "pc", "tool"]);
-const LABEL = { ask: "You", answer: "Claude", error: "Error", pc: "PC", tool: "Tool", pic: "Picture",
+const TALK = new Set(["ask", "answer", "error", "pc", "tool", "look"]);
+const LABEL = { ask: "You", answer: "Claude", error: "Error", pc: "PC", tool: "Tool", look: "Camera", pic: "Picture",
   app: "App", conn: "Connection" };
 let events = [], filter = "talk", ws = null, lastPicAt = 0, modeNames = {};
 

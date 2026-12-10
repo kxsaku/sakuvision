@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""SakuVision camera tool for the voice Claude (an MCP server on stdin/stdout).
+
+Claude gets no picture with a question. When the conversation shows Brandon wants it to
+look, it calls `look`, which fetches the newest picture the phone already uploaded to the
+SakuVision server (127.0.0.1, token auth) and returns it as an image.
+
+Plain JSON-RPC over newline-delimited stdio; no third-party packages.
+"""
+import base64
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+STATE = Path(os.environ.get("SAKUVISION_STATE", Path.home() / ".sakuvision"))
+PORT = int(os.environ.get("SAKUVISION_PORT", "18790"))
+TOKEN = (STATE / "token").read_text().strip()
+
+TOOL = {
+    "name": "look",
+    "description": (
+        "See what Brandon is looking at right now through his glasses camera (or his iPhone "
+        "camera if he chose it). Call this ONLY when answering needs his view: he refers to "
+        "something in front of him ('this', 'that', 'what is it', 'read this', 'does this look "
+        "right', 'what am I looking at') or the question cannot be answered without seeing. "
+        "Never call it for general questions (time, weather, messages, facts, his homelab). "
+        "Default (sharp=false) returns the newest video frame instantly. sharp=true asks the "
+        "glasses for a full still photo: several seconds slower and the glasses make a shutter "
+        "sound, so use it only when fine detail matters (small print, labels, serial numbers) "
+        "or the instant frame was too blurry."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "sharp": {"type": "boolean", "description": "Take a full still photo (slower, shutter sound)."}
+        },
+    },
+}
+
+
+def fetch(sharp: bool) -> dict:
+    url = f"http://127.0.0.1:{PORT}/internal/look?sharp={'1' if sharp else '0'}"
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {TOKEN}"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            body = r.read()
+            note = r.headers.get("X-SakuVision-Note", "")
+            if r.headers.get("Content-Type", "").startswith("image/"):
+                content = [{"type": "image", "data": base64.b64encode(body).decode(), "mimeType": "image/jpeg"}]
+                if note:
+                    content.append({"type": "text", "text": note})
+                return {"content": content}
+            return {"content": [{"type": "text", "text": body.decode(errors="replace")}]}
+    except urllib.error.HTTPError as e:
+        return {"content": [{"type": "text", "text": e.read().decode(errors="replace") or str(e)}], "isError": True}
+    except Exception as e:  # server down, timeout
+        return {"content": [{"type": "text", "text": f"Camera unavailable: {e}"}], "isError": True}
+
+
+def reply(mid, result=None, error=None) -> None:
+    msg = {"jsonrpc": "2.0", "id": mid}
+    if error is not None:
+        msg["error"] = error
+    else:
+        msg["result"] = result
+    sys.stdout.write(json.dumps(msg) + "\n")
+    sys.stdout.flush()
+
+
+def main() -> None:
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            m = json.loads(line)
+        except ValueError:
+            continue
+        method, mid = m.get("method"), m.get("id")
+        if mid is None:          # notification
+            continue
+        if method == "initialize":
+            ver = (m.get("params") or {}).get("protocolVersion") or "2025-06-18"
+            reply(mid, {"protocolVersion": ver, "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "sakuvision", "version": "1.0"}})
+        elif method == "tools/list":
+            reply(mid, {"tools": [TOOL]})
+        elif method == "tools/call":
+            p = m.get("params") or {}
+            if p.get("name") != "look":
+                reply(mid, error={"code": -32602, "message": "unknown tool"})
+            else:
+                reply(mid, fetch(bool((p.get("arguments") or {}).get("sharp"))))
+        elif method == "ping":
+            reply(mid, {})
+        else:
+            reply(mid, error={"code": -32601, "message": "method not found"})
+
+
+if __name__ == "__main__":
+    main()

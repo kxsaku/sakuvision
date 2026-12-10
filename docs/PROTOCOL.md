@@ -48,3 +48,14 @@ One WebSocket between the iPhone app and the server on docker-host.
 redirects to `/dash`. `/dash/ws` streams status + the activity log (asks, answers, tools, pictures,
 app log, connections; last 400 in memory) and accepts `{"t":"speak"|"ask","text":...}`.
 `/dash/pic` is the newest picture the app sent.
+
+
+## Camera: Claude looks only when it decides to (Dec 10 2026)
+- `ask` no longer attaches a picture. The server keeps the newest `frame` in memory (15 s) and Claude
+  gets it only by calling the MCP tool `look` (`server/camera_mcp.py`, registered with `--mcp-config`,
+  allowed in `voice-settings.json`). The tool calls `GET /internal/look?sharp=0|1` (127.0.0.1 + token).
+- Server -> phone (build 15+): `takePhoto` (sharp=1: take a still photo, upload it as `frame` src `photo`)
+  and `grabFrame` (no fresh frame on the server: upload the newest video frame). Older builds ignore them;
+  the server then uses the frame they upload with every question.
+- The app no longer takes photos from phrases in his speech (`wantsPhoto` is unused); quick-question
+  buttons still take a photo.

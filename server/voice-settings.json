@@ -14,6 +14,9 @@
       "Bash(git reset --hard *)",
       "Bash(mkfs *)",
       "Bash(dd *)"
+    ],
+    "allow": [
+      "mcp__sakuvision__look"
     ]
   }
 }
