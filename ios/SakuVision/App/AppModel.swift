@@ -70,6 +70,10 @@ final class AppModel: ObservableObject {
   private var stateTimer: Timer?
   private var frameSentForWake = false
   private var frameInFlight = false
+  /// A full-resolution still photo is being taken / when the last one was sent.
+  private var photoInFlight = false
+  private var lastPhotoAt = Date.distantPast
+  private var photoUnused = false   // the server holds a photo no question has used yet
   private var started = false
 
   init() {
@@ -251,9 +255,12 @@ final class AppModel: ObservableObject {
     guard settings.useCamera, server.isConnected else { return }
     frameSentForWake = true
     frameInFlight = true
+    let started = Date()
     Task {
       defer { frameInFlight = false }
       guard let frame = await glasses.captureFrame() else { return }
+      // never replace a sharper photo that was sent meanwhile
+      guard lastPhotoAt < started else { return }
       trace("frame sent \(frame.0.count) bytes")
       server.send([
         "t": "frame", "jpeg": frame.0.base64EncodedString(), "src": "glasses", "w": frame.1, "h": frame.2,
@@ -263,8 +270,25 @@ final class AppModel: ObservableObject {
 
   // MARK: - Speech events
 
+  /// Take a full still photo now and upload it while he is still talking.
+  private func takePhoto(_ reason: String) {
+    guard settings.useCamera, server.isConnected, !photoInFlight else { return }
+    photoInFlight = true
+    trace("photo: taking (\(reason))")
+    Task { @MainActor in
+      defer { photoInFlight = false }
+      guard let p = await glasses.capturePhotoJPEG(timeout: 5) else { return }
+      lastPhotoAt = Date()
+      photoUnused = true
+      server.send(["t": "frame", "jpeg": p.0.base64EncodedString(), "src": "photo", "w": p.1, "h": p.2])
+      trace("photo sent \(p.0.count) bytes \(p.1)x\(p.2)")
+    }
+  }
+
   private func speechStarted(_ text: String) {
     bargeInIfNeeded(text)
+    // He has started asking (and is aiming / pointing by now): take the sharp photo.
+    if phase == .listening, Date().timeIntervalSince(lastPhotoAt) > 1.5 { takePhoto("speech started") }
     // A follow-up question (no new tap) also gets a fresh picture.
     if phase == .listening, !frameSentForWake, !frameInFlight {
       trace("follow-up: grabbing a frame")
@@ -354,26 +378,28 @@ final class AppModel: ObservableObject {
     transcript.append(Line(fromUser: true, text: text))
     trimTranscript()
     let useFrame = settings.useCamera
-    trace("ask frameInFlight=\(frameInFlight) useFrame=\(useFrame): \"\(text.prefix(80))\"")
-    // The frame grabbed when speech started can be seconds old (he may have pointed or
-    // turned since): send the newest one now, as he finishes asking.
-    if useFrame, let f = glasses.newestFrame() {
-      trace("fresh frame at ask \(f.0.count) bytes \(f.1)x\(f.2)")
-      server.send(["t": "frame", "jpeg": f.0.base64EncodedString(), "src": "glasses", "w": f.1, "h": f.2])
-    }
-    if frameInFlight {
-      // The wake-time frame is still on its way (camera just started): give it up to
-      // 6.5 s (video frame, else a still photo) so the question is answered with the picture.
-      Task { @MainActor [weak self] in
-        let deadline = Date().addingTimeInterval(6.5)
-        while let self, self.frameInFlight, Date() < deadline {
-          try? await Task.sleep(nanoseconds: 50_000_000)
-        }
-        guard let self, self.currentAskID == id else { return }
-        self.server.send(["t": "ask", "id": id, "text": text, "useFrame": useFrame, "voice": self.voicePayload])
+    trace("ask frameInFlight=\(frameInFlight) photoInFlight=\(photoInFlight) useFrame=\(useFrame): \"\(text.prefix(80))\"")
+    Task { @MainActor [weak self] in
+      // Wait (up to 4 s) for the photo / first frame that is on its way.
+      let deadline = Date().addingTimeInterval(4)
+      while let self, self.frameInFlight || self.photoInFlight, Date() < deadline {
+        try? await Task.sleep(nanoseconds: 50_000_000)
       }
-    } else {
-      server.send(["t": "ask", "id": id, "text": text, "useFrame": useFrame, "voice": voicePayload])
+      guard let self, self.currentAskID == id else { return }
+      if useFrame {
+        let photoAge = Date().timeIntervalSince(self.lastPhotoAt)
+        if self.photoUnused && photoAge < 10 {
+          self.photoUnused = false
+          self.trace(String(format: "ask uses photo (%.1f s old)", photoAge))
+        } else if let f = self.glasses.newestFrame() {
+          // no photo: the newest video frame, taken as he finishes asking
+          self.trace("ask uses video frame \(f.0.count) bytes \(f.1)x\(f.2)")
+          self.server.send(["t": "frame", "jpeg": f.0.base64EncodedString(), "src": "glasses", "w": f.1, "h": f.2])
+        } else {
+          self.trace("ask has no picture")
+        }
+      }
+      self.server.send(["t": "ask", "id": id, "text": text, "useFrame": useFrame, "voice": self.voicePayload])
     }
     frameSentForWake = false
     armedUntil = .distantPast

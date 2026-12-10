@@ -413,8 +413,7 @@ final class GlassesManager: ObservableObject {
       try? await Task.sleep(nanoseconds: 50_000_000)
     }
     onLog?("captureFrame: no video frame after \(timeout) s (\(streamCodec), stream=\(String(describing: streamState))) decoder: \(decoder.stats())")
-    // Fallback: a still photo from the glasses camera.
-    return await capturePhotoJPEG(timeout: 4)
+    return nil   // AppModel takes a full still photo separately (the better picture anyway)
   }
 
   private func photoArrived(_ data: Data) {
@@ -426,13 +425,19 @@ final class GlassesManager: ObservableObject {
     w.cont.resume(returning: data)
   }
 
-  /// Ask the glasses for a still photo; returns it as a JPEG of at most 1280 px.
-  func capturePhotoJPEG(timeout: Double) async -> (Data, Int, Int)? {
-    guard let stream = camera?.stream else {
-      onLog?("photo: no camera stream")
+  /// Ask the glasses for a full still photo (far sharper than video frames, which the
+  /// glasses shrink to fit Bluetooth). Returns a JPEG of at most `maxSide` px.
+  func capturePhotoJPEG(timeout: Double, maxSide: CGFloat = 1568) async -> (Data, Int, Int)? {
+    let t0 = Date()
+    warmCamera()
+    // capturePhoto needs a running stream: wait for it (camera may be just starting).
+    while streamState != .streaming, cameraUsable || camera != nil, Date().timeIntervalSince(t0) < 3 {
+      try? await Task.sleep(nanoseconds: 50_000_000)
+    }
+    guard let stream = camera?.stream, streamState == .streaming else {
+      onLog?("photo: camera stream not running (\(String(describing: streamState)))")
       return nil
     }
-    let t0 = Date()
     guard stream.capturePhoto(format: .jpeg) else {
       onLog?("photo: capturePhoto refused (stream=\(String(describing: streamState)))")
       return nil
@@ -455,16 +460,17 @@ final class GlassesManager: ObservableObject {
       onLog?(String(format: "photo: nothing after %.1f s", Date().timeIntervalSince(t0)))
       return nil
     }
-    let scale = min(1, 1280 / max(image.size.width, image.size.height))
+    let original = "\(Int(image.size.width))x\(Int(image.size.height))"
+    let scale = min(1, maxSide / max(image.size.width, image.size.height))
     let size = CGSize(width: (image.size.width * scale).rounded(), height: (image.size.height * scale).rounded())
     let format = UIGraphicsImageRendererFormat()
     format.scale = 1
     let small = UIGraphicsImageRenderer(size: size, format: format).image { _ in
       image.draw(in: CGRect(origin: .zero, size: size))
     }
-    guard let jpeg = small.jpegData(compressionQuality: 0.75) else { return nil }
-    onLog?(String(format: "photo ready in %.2f s (%d B original, %d B sent, %dx%d)", Date().timeIntervalSince(t0),
-                  data.count, jpeg.count, Int(size.width), Int(size.height)))
+    guard let jpeg = small.jpegData(compressionQuality: 0.85) else { return nil }
+    onLog?(String(format: "photo ready in %.2f s (original %@ %d B -> sent %dx%d %d B)", Date().timeIntervalSince(t0),
+                  original, data.count, Int(size.width), Int(size.height), jpeg.count))
     return (jpeg, Int(size.width), Int(size.height))
   }
 
