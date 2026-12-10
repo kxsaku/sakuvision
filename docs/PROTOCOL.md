@@ -17,7 +17,7 @@ One WebSocket between the iPhone app and the server on docker-host.
 | `frame` | `jpeg` (base64), `src` (`glasses`, `photo` = glasses still, `phone`, `phone-photo`), `w`, `h` | newest camera frame. Server keeps only the latest one, in memory. Send at wake time (and while listening, at most 1/s). |
 | `ask` | `id` (uuid), `text`, `useFrame` (bool), `voice` {`engine`,`voice`,`speed`} or null, `mode` (expert mode id) | a finished utterance. If `useFrame` and the latest frame is < 15 s old, it is attached as an image. The mode's instructions (server/modes.json) and an iPhone-camera note are prefixed to the text. |
 | `cancel` | `id` | user barged in / tapped stop. Server interrupts the running answer. |
-| `state` | `glasses` {`connected`,`registered`,`battery`,`streaming`,`thermal`}, `app` {`listening`,`mode`} | telemetry, send on change and every 60 s. Used for alerts. |
+| `state` | `glasses` {`connected`,`registered`,`battery`,`streaming`,`thermal`}, `app` {`listening`,`mode` (`wake`/`tap`), `keepRunning` (background mode on), `background` (app closed or phone locked), `phase`, `camera`, ...} | telemetry, send on change and every 60 s. Used for alerts. |
 | `ping` | — | keepalive every 20 s. |
 | `modes` | — | asks for the expert mode list again (also sent in `ready`). |
 

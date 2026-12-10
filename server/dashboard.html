@@ -166,6 +166,8 @@ function renderStatus(s) {
     ["App", p.connected ? "Connected" : "Not connected", p.connected ? "ok" : "bad"],
     ["Build", p.build ?? "-"],
     ["State", p.phase ?? "-"],
+    ["On screen", p.background === undefined ? "-" : p.background ? "No (closed or locked)" : "Yes"],
+    ["Works closed", p.keepRunning === undefined ? "-" : p.keepRunning ? "On" : "Off"],
     ["Last seen", ago(p.lastSeenAgoS)],
     ["Camera", p.camera === undefined ? "-" : p.camera === "phone" ? "iPhone camera" : "Glasses"],
     ["Mode", modeName],

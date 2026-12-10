@@ -134,7 +134,7 @@ final class AppModel: ObservableObject {
   /// The iPhone camera runs only while it is the chosen camera (and the app is on screen).
   private func applyCameraSource() {
     guard started else { return }
-    if settings.useCamera && settings.usesPhoneCamera {
+    if settings.useCamera && settings.usesPhoneCamera && !inBackground {
       glasses.stopCamera()
       phoneCamera.start()
     } else if phoneCamera.running {
@@ -165,20 +165,46 @@ final class AppModel: ObservableObject {
 
   // MARK: - Camera (glasses or iPhone)
 
-  private var cameraLabel: String { settings.usesPhoneCamera ? "phone" : "glasses" }
+  /// The app is closed / the phone is locked (only reachable with background mode on, or
+  /// briefly while iOS lets the app finish).
+  private var inBackground: Bool { UIApplication.shared.applicationState == .background }
+
+  /// The iPhone camera only runs while the app is on screen; in the background the glasses
+  /// camera is used instead.
+  private var phoneCam: Bool { settings.usesPhoneCamera && !inBackground }
+  private var cameraLabel: String { phoneCam ? "phone" : "glasses" }
 
   private func cameraFrame() async -> (Data, Int, Int)? {
-    if settings.usesPhoneCamera { return await phoneCamera.captureFrame() }
+    if phoneCam { return await phoneCamera.captureFrame() }
     return await glasses.captureFrame()
   }
 
   private func cameraPhoto(timeout: Double) async -> (Data, Int, Int)? {
-    if settings.usesPhoneCamera { return await phoneCamera.capturePhotoJPEG(timeout: timeout) }
+    if phoneCam { return await phoneCamera.capturePhotoJPEG(timeout: timeout) }
     return await glasses.capturePhotoJPEG(timeout: timeout)
   }
 
   private func cameraNewest(maxAge: Double) -> (Data, Int, Int)? {
-    settings.usesPhoneCamera ? phoneCamera.newestFrame(maxAge: maxAge) : glasses.newestFrame(maxAge: maxAge)
+    phoneCam ? phoneCamera.newestFrame(maxAge: maxAge) : glasses.newestFrame(maxAge: maxAge)
+  }
+
+  // MARK: - App closed / reopened
+
+  /// Called when the app leaves or returns to the screen.
+  func sceneChanged(onScreen: Bool) {
+    guard started else { return }
+    trace(onScreen ? "app on screen" : "app closed / phone locked (keep working: \(settings.keepsRunning))")
+    if onScreen {
+      // A background (hvc1) glasses stream is no use on screen; the next question starts a fresh one.
+      glasses.stopCamera()
+      applyCameraSource()
+    } else {
+      // iOS pauses the iPhone camera and the glasses video stream anyway.
+      if phoneCamera.running { phoneCamera.stop() }
+      glasses.stopCamera()
+    }
+    refreshListening()
+    sendState()
   }
 
   /// Keep the chosen engine loaded on the server (it unloads every other engine).
@@ -270,9 +296,9 @@ final class AppModel: ObservableObject {
     let wantListening: Bool
     switch phase {
     case .listening: wantListening = true
-    case .speaking: wantListening = settings.voiceBargeIn || settings.wakeWordMode
-    case .thinking: wantListening = settings.wakeWordMode
-    case .idle: wantListening = settings.wakeWordMode || Date() < armedUntil
+    case .speaking: wantListening = settings.voiceBargeIn || settings.alwaysListening
+    case .thinking: wantListening = settings.alwaysListening
+    case .idle: wantListening = settings.alwaysListening || Date() < armedUntil
     }
     if wantListening { listener.start() } else { listener.stop() }
   }
@@ -319,7 +345,8 @@ final class AppModel: ObservableObject {
 
   /// Grab a camera frame now and upload it while the user is still talking.
   private func sendFrameEarly() {
-    guard settings.useCamera, server.isConnected else { return }
+    // In the background the glasses send no video frames (build 6 test); only photos work there.
+    guard settings.useCamera, server.isConnected, !inBackground else { return }
     frameSentForWake = true
     frameInFlight = true
     let started = Date()
@@ -345,7 +372,7 @@ final class AppModel: ObservableObject {
     trace("photo: taking (\(reason))")
     // Taking the photo briefly interrupts the glasses mic; don't treat that gap as the end of
     // his sentence (it cut him off mid-sentence in build 9).
-    let phone = settings.usesPhoneCamera
+    let phone = phoneCam
     if !phone { listener.silenceSeconds = settings.silenceSeconds + 1.5 }
     Task { @MainActor in
       defer {
@@ -399,7 +426,7 @@ final class AppModel: ObservableObject {
       takePhoto("asked to look: \"\(text.suffix(40))\"")
     }
     // Wake-word mode: start the camera as soon as the wake word is heard.
-    if settings.wakeWordMode, phase == .idle, !frameSentForWake, AppModel.stripWakeWord(text) != nil {
+    if settings.alwaysListening, phase == .idle, !frameSentForWake, AppModel.stripWakeWord(text) != nil {
       sendFrameEarly()
     }
   }
@@ -408,7 +435,7 @@ final class AppModel: ObservableObject {
     var text = raw
     let armed = Date() < armedUntil || phase == .listening
     if !armed {
-      guard settings.wakeWordMode, let stripped = AppModel.stripWakeWord(raw) else { return }
+      guard settings.alwaysListening, let stripped = AppModel.stripWakeWord(raw) else { return }
       text = stripped
       if text.isEmpty {
         // Just "hey claude": arm and wait for the question.
@@ -653,7 +680,7 @@ final class AppModel: ObservableObject {
   }
 
   private func followUp() {
-    if !settings.usesPhoneCamera { glasses.scheduleCameraStop(after: settings.cameraIdleSeconds) }
+    if !phoneCam { glasses.scheduleCameraStop(after: settings.cameraIdleSeconds) }
     armedUntil = Date().addingTimeInterval(settings.followUpSeconds)
     listener.reset()
     set(settings.followUpSeconds > 0 ? .listening : .idle)  // follow-up without a new tap
@@ -679,7 +706,8 @@ final class AppModel: ObservableObject {
       "glasses": glasses.snapshot(),
       "app": [
         "listening": listener.isRunning,
-        "mode": settings.wakeWordMode ? "wake" : "tap",
+        "mode": settings.alwaysListening ? "wake" : "tap",
+        "keepRunning": settings.keepsRunning,
         "phase": phase.rawValue,
         "glassesMic": AudioSessionController.shared.usingGlassesMic,
         "profileDaysLeft": profileDaysLeft.map { $0 as Any } ?? NSNull(),

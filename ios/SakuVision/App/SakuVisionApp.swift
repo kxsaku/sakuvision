@@ -4,6 +4,7 @@ import SwiftUI
 @main
 struct SakuVisionApp: App {
   @StateObject private var model: AppModel
+  @Environment(\.scenePhase) private var scenePhase
 
   init() {
     do {
@@ -26,6 +27,11 @@ struct SakuVisionApp: App {
         // Callback from the Meta AI app after registration / permission prompts.
         .onOpenURL { url in model.glasses.handle(url: url) }
         .preferredColorScheme(.dark)
+    }
+    .onChange(of: scenePhase) { _, phase in
+      // .inactive (app switcher, Control Centre) is not "closed"; only .active / .background count.
+      if phase == .active { model.sceneChanged(onScreen: true) }
+      if phase == .background { model.sceneChanged(onScreen: false) }
     }
   }
 }

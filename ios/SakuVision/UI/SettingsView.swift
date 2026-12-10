@@ -34,7 +34,21 @@ struct SettingsView: View {
         }
 
         Section {
-          Toggle("Always listen for \"Hey Claude\"", isOn: $draft.wakeWordMode)
+          Toggle("Keep working when the app is closed", isOn: Binding(
+            get: { draft.keepsRunning }, set: { draft.backgroundMode = $0 }))
+        } header: {
+          Text("Background")
+        } footer: {
+          Text(
+            "Say \"Hey Claude\" (or \"Jarvis\") any time, even with SakuVision closed or the phone locked. The microphone stays open, so iOS shows the microphone indicator and glasses audio stays at call quality. With the app closed, pictures come only from the glasses and only when you ask it to look. Open SakuVision once after the phone restarts or after you swipe it away. \"Hey Meta\" still goes to Meta AI."
+          )
+        }
+
+        Section {
+          // Background mode needs the wake word, so it is shown on (and locked) while that is on.
+          Toggle("Always listen for \"Hey Claude\"", isOn: Binding(
+            get: { draft.wakeWordMode || draft.keepsRunning }, set: { draft.wakeWordMode = $0 }))
+            .disabled(draft.keepsRunning)
           Toggle("Attach what the camera sees", isOn: $draft.useCamera)
           Picker("Camera", selection: Binding(
             get: { draft.usesPhoneCamera ? "phone" : "glasses" },

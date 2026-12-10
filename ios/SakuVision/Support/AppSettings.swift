@@ -8,6 +8,12 @@ struct AppSettings: Codable, Equatable {
   /// false = tap mode (double-tap the glasses / press the button, then talk).
   /// true = always listening, only acts on "hey claude" / "claude" / "jarvis".
   var wakeWordMode: Bool = false
+  /// Keep working when the app is closed or the phone is locked: the microphone stays open
+  /// (wake word always on). Optional so settings saved by older builds still decode.
+  var backgroundMode: Bool? = nil
+  var keepsRunning: Bool { backgroundMode ?? false }
+  /// Listen for the wake word all the time.
+  var alwaysListening: Bool { wakeWordMode || keepsRunning }
   /// AVSpeechSynthesisVoice identifier; empty = best available en-US voice.
   var voiceIdentifier: String = ""
   var speechRate: Float = 0.53

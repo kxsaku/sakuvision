@@ -229,7 +229,7 @@ struct ContentView: View {
 
   private var buttonTitle: String {
     switch model.phase {
-    case .idle: return model.settings.wakeWordMode ? "Say \"Hey Claude\" or tap" : "Tap to talk"
+    case .idle: return model.settings.alwaysListening ? "Say \"Hey Claude\" or tap" : "Tap to talk"
     case .listening: return "Listening - tap to cancel"
     case .thinking: return "Thinking - tap to stop"
     case .speaking: return "Tap to interrupt"

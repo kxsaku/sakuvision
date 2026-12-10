@@ -1,6 +1,7 @@
 import AVFoundation
 import Combine
 import Speech
+import UIKit
 
 /// On-device speech recognition from whatever input the audio session uses
 /// (the glasses' HFP mic when connected).
@@ -8,6 +9,10 @@ import Speech
 /// - Endpointing: an utterance is final after `silenceSeconds` with no new words.
 /// - Never goes deaf: any error, any final result, or 50 s of runtime restarts the
 ///   recognizer while `shouldRun` is true.
+/// - The microphone (AVAudioEngine) keeps running between utterances; only the recognition
+///   request is swapped. iOS suspends a background app the moment its recording stops, and
+///   may refuse to start recording again from the background, so the engine stops only in
+///   `stop()` or for an audio route change.
 ///
 /// SFSpeechRecognizer is used (not iOS 26 SpeechAnalyzer) because this app is built
 /// without a Mac and SFSpeechRecognizer's API is the one that can be written with
@@ -41,6 +46,20 @@ final class SpeechListener: ObservableObject {
   /// Bumped per recognition task so late callbacks from an old task are dropped.
   private var taskGeneration = 0
   private var tapInstalled = false
+  /// The request the always-running microphone tap feeds (read on the audio thread).
+  private let sink = RequestSink()
+
+  init() {
+    // iOS stops the engine itself when the hardware format changes (e.g. glasses connect).
+    NotificationCenter.default.addObserver(
+      forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
+    ) { [weak self] _ in
+      Task { @MainActor in
+        self?.onLog?("audio engine configuration changed: restarting microphone")
+        self?.routeChanged()
+      }
+    }
+  }
 
   func requestAuthorization() async -> Bool {
     let status: SFSpeechRecognizerAuthorizationStatus = await withCheckedContinuation { cont in
@@ -59,6 +78,7 @@ final class SpeechListener: ObservableObject {
   func stop() {
     shouldRun = false
     end()
+    stopEngine()
   }
 
   /// Drop whatever is half-heard and start a fresh utterance (e.g. after the assistant spoke).
@@ -72,7 +92,50 @@ final class SpeechListener: ObservableObject {
   func routeChanged() {
     guard shouldRun else { return }
     end()
+    stopEngine()
     scheduleRestart(after: 0.3)
+  }
+
+  /// Start the microphone if it is not running. On failure a retry is scheduled.
+  private func startEngineIfNeeded() -> Bool {
+    if engine.isRunning && tapInstalled { return true }
+    AudioSessionController.shared.prepare()
+    let input = engine.inputNode
+    let format = input.outputFormat(forBus: 0)
+    guard format.channelCount > 0, format.sampleRate > 0 else {
+      // Happens mid route change; try again shortly.
+      scheduleRestart(after: 0.5)
+      return false
+    }
+    if tapInstalled { input.removeTap(onBus: 0) }
+    let sink = self.sink
+    input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+      sink.append(buffer)
+    }
+    tapInstalled = true
+    engine.prepare()
+    do {
+      try engine.start()
+    } catch {
+      let bg = UIApplication.shared.applicationState == .background
+      NSLog("[SakuVision] audio engine start failed: \(error.localizedDescription)")
+      onLog?("audio engine start failed\(bg ? " (in background)" : ""): \(error.localizedDescription)")
+      input.removeTap(onBus: 0)
+      tapInstalled = false
+      scheduleRestart(after: 1)
+      return false
+    }
+    onLog?("microphone started")
+    return true
+  }
+
+  private func stopEngine() {
+    sink.set(nil)
+    if engine.isRunning { engine.stop() }
+    if tapInstalled {
+      engine.inputNode.removeTap(onBus: 0)
+      tapInstalled = false
+    }
   }
 
   // MARK: - Internals
@@ -83,8 +146,6 @@ final class SpeechListener: ObservableObject {
       scheduleRestart(after: 2)
       return
     }
-    AudioSessionController.shared.prepare()
-
     let req = SFSpeechAudioBufferRecognitionRequest()
     req.shouldReportPartialResults = true
     req.addsPunctuation = true
@@ -94,29 +155,8 @@ final class SpeechListener: ObservableObject {
     }
     request = req
 
-    let input = engine.inputNode
-    let format = input.outputFormat(forBus: 0)
-    guard format.channelCount > 0, format.sampleRate > 0 else {
-      // Happens mid route change; try again shortly.
-      scheduleRestart(after: 0.5)
-      return
-    }
-    if tapInstalled { input.removeTap(onBus: 0) }
-    input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak req] buffer, _ in
-      req?.append(buffer)
-    }
-    tapInstalled = true
-    engine.prepare()
-    do {
-      try engine.start()
-    } catch {
-      NSLog("[SakuVision] audio engine start failed: \(error.localizedDescription)")
-      onLog?("audio engine start failed: \(error.localizedDescription)")
-      input.removeTap(onBus: 0)
-      tapInstalled = false
-      scheduleRestart(after: 1)
-      return
-    }
+    guard startEngineIfNeeded() else { return }
+    sink.set(req)
 
     taskGeneration += 1
     let gen = taskGeneration
@@ -201,15 +241,11 @@ final class SpeechListener: ObservableObject {
     recycleWork?.cancel()
     recycleWork = nil
     taskGeneration += 1
+    sink.set(nil)
     task?.cancel()
     task = nil
     request?.endAudio()
     request = nil
-    if engine.isRunning { engine.stop() }
-    if tapInstalled {
-      engine.inputNode.removeTap(onBus: 0)
-      tapInstalled = false
-    }
     isRunning = false
     heardSomething = false
     partial = ""
@@ -225,5 +261,24 @@ final class SpeechListener: ObservableObject {
     }
     restartWork = work
     DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
+  }
+}
+
+/// Hands microphone buffers (audio thread) to the current recognition request (main actor).
+private final class RequestSink: @unchecked Sendable {
+  private let lock = NSLock()
+  private var request: SFSpeechAudioBufferRecognitionRequest?
+
+  func set(_ r: SFSpeechAudioBufferRecognitionRequest?) {
+    lock.lock()
+    request = r
+    lock.unlock()
+  }
+
+  func append(_ buffer: AVAudioPCMBuffer) {
+    lock.lock()
+    let r = request
+    lock.unlock()
+    r?.append(buffer)
   }
 }
