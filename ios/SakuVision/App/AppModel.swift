@@ -265,6 +265,11 @@ final class AppModel: ObservableObject {
 
   private func speechStarted(_ text: String) {
     bargeInIfNeeded(text)
+    // A follow-up question (no new tap) also gets a fresh picture.
+    if phase == .listening, !frameSentForWake, !frameInFlight {
+      trace("follow-up: grabbing a frame")
+      sendFrameEarly()
+    }
   }
 
   /// Talking over an answer stops it. Two words are required so a cough or a bit of
@@ -352,9 +357,9 @@ final class AppModel: ObservableObject {
     trace("ask frameInFlight=\(frameInFlight) useFrame=\(useFrame): \"\(text.prefix(80))\"")
     if frameInFlight {
       // The wake-time frame is still on its way (camera just started): give it up to
-      // 3 s so the question is answered with the picture, not without it.
+      // 6.5 s (video frame, else a still photo) so the question is answered with the picture.
       Task { @MainActor [weak self] in
-        let deadline = Date().addingTimeInterval(3.0)
+        let deadline = Date().addingTimeInterval(6.5)
         while let self, self.frameInFlight, Date() < deadline {
           try? await Task.sleep(nanoseconds: 50_000_000)
         }

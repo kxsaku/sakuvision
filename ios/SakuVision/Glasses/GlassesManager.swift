@@ -42,6 +42,10 @@ final class GlassesManager: ObservableObject {
   var streamFrameRate: UInt = 7
 
   let decoder = FrameDecoder()
+  /// Codec of the running stream (for logs).
+  private var streamCodec = "?"
+  /// Waiting for a still photo from `capturePhoto` (id guards against a stale timeout).
+  private var photoWaiter: (id: UUID, cont: CheckedContinuation<Data?, Never>)?
 
   private let wearables: any WearablesInterface = Wearables.shared
   private let selector: AutoDeviceSelector
@@ -357,7 +361,13 @@ final class GlassesManager: ObservableObject {
   func warmCamera() {
     cameraIdleWork?.cancel()
     guard camera == nil, let s = session, s.state == .started, cameraPermission == .granted else { return }
-    let config = StreamConfiguration(videoCodec: .hvc1, resolution: streamResolution, frameRate: streamFrameRate)
+    // .raw while the app is on screen (frames come decoded by the SDK); .hvc1 only in the
+    // background, where .raw pauses. Build 6 test: .hvc1 reached "streaming" but delivered 0 frames.
+    let background = UIApplication.shared.applicationState == .background
+    let codec: VideoCodec = background ? .hvc1 : .raw
+    streamCodec = background ? "hvc1" : "raw"
+    let config = StreamConfiguration(videoCodec: codec, resolution: streamResolution, frameRate: streamFrameRate)
+    onLog?("camera: starting \(streamCodec) stream \(String(describing: streamResolution)) \(streamFrameRate) fps")
     do {
       guard let cam = try s.addCamera(config: config) else { return }
       camera = cam
@@ -368,6 +378,10 @@ final class GlassesManager: ObservableObject {
       }.store(in: streamBag)
       stream.videoFramePublisher.listen { frame in
         decoder.decode(frame.sampleBuffer)  // off the main actor, every frame (HEVC needs them all)
+      }.store(in: streamBag)
+      stream.photoDataPublisher.listen { [weak self] photo in
+        let data = photo.data
+        Task { @MainActor in self?.photoArrived(data) }
       }.store(in: streamBag)
       stream.errorPublisher.listen { [weak self] error in
         Task { @MainActor in self?.lastError = "Camera: \(error.localizedDescription)" }
@@ -398,8 +412,60 @@ final class GlassesManager: ObservableObject {
       }
       try? await Task.sleep(nanoseconds: 50_000_000)
     }
-    onLog?("captureFrame: no frame after \(timeout) s (stream=\(String(describing: streamState))) decoder: \(decoder.stats())")
-    return nil
+    onLog?("captureFrame: no video frame after \(timeout) s (\(streamCodec), stream=\(String(describing: streamState))) decoder: \(decoder.stats())")
+    // Fallback: a still photo from the glasses camera.
+    return await capturePhotoJPEG(timeout: 4)
+  }
+
+  private func photoArrived(_ data: Data) {
+    guard let w = photoWaiter else {
+      onLog?("photo arrived late (\(data.count) B), ignored")
+      return
+    }
+    photoWaiter = nil
+    w.cont.resume(returning: data)
+  }
+
+  /// Ask the glasses for a still photo; returns it as a JPEG of at most 1280 px.
+  func capturePhotoJPEG(timeout: Double) async -> (Data, Int, Int)? {
+    guard let stream = camera?.stream else {
+      onLog?("photo: no camera stream")
+      return nil
+    }
+    let t0 = Date()
+    guard stream.capturePhoto(format: .jpeg) else {
+      onLog?("photo: capturePhoto refused (stream=\(String(describing: streamState)))")
+      return nil
+    }
+    let id = UUID()
+    if let old = photoWaiter {
+      photoWaiter = nil
+      old.cont.resume(returning: nil)
+    }
+    let data: Data? = await withCheckedContinuation { c in
+      photoWaiter = (id, c)
+      Task { @MainActor [weak self] in
+        try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+        guard let self, let w = self.photoWaiter, w.id == id else { return }
+        self.photoWaiter = nil
+        w.cont.resume(returning: nil)
+      }
+    }
+    guard let data, let image = UIImage(data: data) else {
+      onLog?(String(format: "photo: nothing after %.1f s", Date().timeIntervalSince(t0)))
+      return nil
+    }
+    let scale = min(1, 1280 / max(image.size.width, image.size.height))
+    let size = CGSize(width: (image.size.width * scale).rounded(), height: (image.size.height * scale).rounded())
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    let small = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+      image.draw(in: CGRect(origin: .zero, size: size))
+    }
+    guard let jpeg = small.jpegData(compressionQuality: 0.75) else { return nil }
+    onLog?(String(format: "photo ready in %.2f s (%d B original, %d B sent, %dx%d)", Date().timeIntervalSince(t0),
+                  data.count, jpeg.count, Int(size.width), Int(size.height)))
+    return (jpeg, Int(size.width), Int(size.height))
   }
 
   /// Stop the camera after `seconds` of no use (camera LED + glasses battery).
@@ -422,6 +488,14 @@ final class GlassesManager: ObservableObject {
   private func streamStateChanged(_ state: StreamState) {
     streamState = state
     onLog?("camera stream: \(String(describing: state))")
+    if state == .streaming {
+      // Report whether frames actually flow (build 6: "streaming" with 0 frames).
+      Task { @MainActor [weak self] in
+        try? await Task.sleep(nanoseconds: 3_000_000_000)
+        guard let self, self.streamState == .streaming else { return }
+        self.onLog?("camera 3 s into \(self.streamCodec) stream: \(self.decoder.stats())")
+      }
+    }
     if state == .stopped {
       streamBag.clear()
       camera?.stop()
