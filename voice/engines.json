@@ -1,4 +1,191 @@
 {
+ "ming": {
+  "name": "Ming 3.0 (slow)",
+  "device": "GPU",
+  "python": "D:\\SakuVoice\\venv-ming\\Scripts\\python.exe",
+  "worker": "D:\\SakuVoice\\gateway\\worker_ming.py",
+  "default_voice": "US_Emma",
+  "start_timeout": 300,
+  "env": {
+   "HF_HUB_OFFLINE": "1"
+  },
+  "voices": [
+   {
+    "id": "US_Emma",
+    "name": "Emma (US F)"
+   },
+   {
+    "id": "UK_George",
+    "name": "George (UK M)"
+   },
+   {
+    "id": "UK_Charlotte",
+    "name": "Charlotte (UK F)"
+   },
+   {
+    "id": "clone_af_heart",
+    "name": "Heart clone (US F)"
+   }
+  ]
+ },
+ "phonon": {
+  "name": "Phonon 31M",
+  "device": "CPU",
+  "python": "D:\\SakuVoice\\venv-phonon\\Scripts\\python.exe",
+  "worker": "D:\\SakuVoice\\gateway\\worker_phonon.py",
+  "default_voice": "Harper",
+  "start_timeout": 120,
+  "voices": [
+   {
+    "id": "Harper",
+    "name": "Harper (Modern, confident and friendly voice w...)"
+   },
+   {
+    "id": "Miles",
+    "name": "Miles (Resonant and decisive, with genuine dy...)"
+   },
+   {
+    "id": "Maeve",
+    "name": "Maeve (A sparky, attentive British English ad...)"
+   },
+   {
+    "id": "Zoey",
+    "name": "Zoey (Playful, upbeat and Gen Z energy voice...)"
+   },
+   {
+    "id": "Juniper",
+    "name": "Juniper (Cheerful presence with real resonance...)"
+   },
+   {
+    "id": "Everly",
+    "name": "Everly (Rounded, soft-edged tone with gentle l...)"
+   },
+   {
+    "id": "Hadley",
+    "name": "Hadley (Settled, even-toned and genuinely kind...)"
+   },
+   {
+    "id": "Delia",
+    "name": "Delia (Low, grounded and quick to the point...)"
+   },
+   {
+    "id": "Easton",
+    "name": "Easton (Punchy and close in, with crisp conson...)"
+   },
+   {
+    "id": "Micah",
+    "name": "Micah (Buoyant and high in energy, with a pla...)"
+   },
+   {
+    "id": "Trevor",
+    "name": "Trevor (Buoyant energy over a resonant mid-low...)"
+   },
+   {
+    "id": "Russell",
+    "name": "Russell (A high-energy American adult voice tha...)"
+   },
+   {
+    "id": "Preston",
+    "name": "Preston (Trim, focused delivery with clean edge...)"
+   },
+   {
+    "id": "Freya",
+    "name": "Freya (A young British voice, glossy and conf...)"
+   },
+   {
+    "id": "Pippa",
+    "name": "Pippa (A confident, upbeat British English ad...)"
+   },
+   {
+    "id": "Elodie-Rose",
+    "name": "Elodie-Rose (A young British voice with sharp, enth...)"
+   },
+   {
+    "id": "Imogen",
+    "name": "Imogen (A bubbly, friendly British English adu...)"
+   },
+   {
+    "id": "Lottie",
+    "name": "Lottie (Sparky and to the point, high forward...)"
+   },
+   {
+    "id": "Alfie",
+    "name": "Alfie (Punchy and forward, with crisp consona...)"
+   },
+   {
+    "id": "Hugh",
+    "name": "Hugh (Soft and close, airy in texture, with...)"
+   },
+   {
+    "id": "Edwin",
+    "name": "Edwin (Efficient and firm, sincere in attenti...)"
+   },
+   {
+    "id": "Spencer",
+    "name": "Spencer (Light and airy, sitting a touch higher...)"
+   },
+   {
+    "id": "Toby",
+    "name": "Toby (A sparky, attentive British English ad...)"
+   },
+   {
+    "id": "Teddy",
+    "name": "Teddy (Sparky and close in, quick off the mar...)"
+   },
+   {
+    "id": "Bryony",
+    "name": "Bryony (Full, rich mid-range tones, softly rel...)"
+   },
+   {
+    "id": "Captain Silas Blackwater",
+    "name": "Captain Silas Blackwater (An old British pirate captain from the...)"
+   },
+   {
+    "id": "Morwenna of the Deep",
+    "name": "Morwenna of the Deep (A sultry, seductive woman in her thirt...)"
+   },
+   {
+    "id": "Old Mortlake",
+    "name": "Old Mortlake (An elderly gravedigger in a Victorian...)"
+   },
+   {
+    "id": "Azgorath",
+    "name": "Azgorath (An enormous ancient demon. A cavernous...)"
+   },
+   {
+    "id": "Fennick the Young Elf",
+    "name": "Fennick the Young Elf (A curious, kind-hearted elf boy of abo...)"
+   },
+   {
+    "id": "The Thing Under the Stairs",
+    "name": "The Thing Under the Stairs (A monstrous creature lurking in the da...)"
+   },
+   {
+    "id": "Vyrmathrax the Ancient",
+    "name": "Vyrmathrax the Ancient (An ancient dragon, thousands of years...)"
+   },
+   {
+    "id": "Grub the Ogre",
+    "name": "Grub the Ogre (A big, good-natured ogre who lives und...)"
+   },
+   {
+    "id": "Master Aldric",
+    "name": "Master Aldric (A wise old British wizard, around eigh...)"
+   },
+   {
+    "id": "The Snow Queen",
+    "name": "The Snow Queen (A regal, cold-hearted queen of ice. A...)"
+   },
+   {
+    "id": "Sir Bramwell",
+    "name": "Sir Bramwell (A brave but pompous English knight, mi...)"
+   },
+   {
+    "id": "Fairy Godmother",
+    "name": "Fairy Godmother (A kind fairy godmother, an older woman...)"
+   }
+  ]
+ },
  "kokoro": {
   "name": "Kokoro 82M",
   "device": "GPU",

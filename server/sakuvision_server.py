@@ -43,7 +43,9 @@ WEBHOOKS = Path.home() / ".config/saku-discord/webhooks.json"
 # SakuVoice gateway on saku-server (GPU text-to-speech, one engine loaded at a time).
 VOICE_URL = os.environ.get("SAKUVISION_VOICE_URL", "http://192.168.10.36:18791")
 VOICE_SAY_TIMEOUT = 8.0       # per sentence; past this the phone speaks it with the iPhone voice
-VOICE_COLD_TIMEOUT = 240.0    # preview / select may have to load a model first
+VOICE_COLD_TIMEOUT = 240.0
+VOICE_SLOW = {"ming"}         # slower than real time on the GTX 1060: wait for it instead of falling back
+VOICE_SLOW_TIMEOUT = 60.0    # preview / select may have to load a model first
 
 log = logging.getLogger("sakuvision")
 
@@ -212,7 +214,8 @@ class Turn:
             # Synthesize every sentence as soon as it exists (in parallel with Claude still
             # writing), but deliver strictly in order: each send waits for the previous one.
             audio = asyncio.create_task(voice.synth(self.vo["engine"], self.vo.get("voice", ""), s,
-                                                    float(self.vo.get("speed") or 1.0), VOICE_SAY_TIMEOUT))
+                                                    float(self.vo.get("speed") or 1.0),
+                                                    VOICE_SLOW_TIMEOUT if self.vo["engine"] in VOICE_SLOW else VOICE_SAY_TIMEOUT))
             self.last_send = asyncio.create_task(self._deliver(self.last_send, seq, s, audio))
 
     async def _deliver(self, prev: asyncio.Task | None, seq: int, text: str, audio: asyncio.Task) -> None:
