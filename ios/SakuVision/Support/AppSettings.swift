@@ -11,6 +11,16 @@ struct AppSettings: Codable, Equatable {
   /// AVSpeechSynthesisVoice identifier; empty = best available en-US voice.
   var voiceIdentifier: String = ""
   var speechRate: Float = 0.53
+  /// Server voice engine ("kokoro", "phonon", "ming", ...) or "iphone" for the on-device voice.
+  /// Optional so settings saved by older builds still decode (nil = Kokoro).
+  var voiceEngine: String? = nil
+  /// Voice id inside that engine; nil = the engine's default voice.
+  var serverVoice: String? = nil
+  /// Playback speed for server voices (1.0 = normal).
+  var serverSpeed: Double? = nil
+
+  var engine: String { (voiceEngine?.isEmpty == false ? voiceEngine : nil) ?? "kokoro" }
+  var usesServerVoice: Bool { engine != "iphone" }
   /// Seconds of silence that end an utterance.
   var silenceSeconds: Double = 0.6
   /// Keep the glasses camera streaming this long after the last exchange (camera LED + battery).

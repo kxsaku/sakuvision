@@ -20,6 +20,19 @@ final class AppModel: ObservableObject {
     case speaking = "Speaking"
   }
 
+  /// A voice engine on the SakuVoice server (saku-server GPU).
+  struct VoiceEngine: Identifiable, Equatable {
+    struct Voice: Identifiable, Equatable {
+      let id: String
+      let name: String
+    }
+    let id: String
+    let name: String
+    let device: String
+    let voices: [Voice]
+    let running: Bool
+  }
+
   struct Line: Identifiable {
     let id = UUID()
     let fromUser: Bool
@@ -37,6 +50,12 @@ final class AppModel: ObservableObject {
   @Published private(set) var transcript: [Line] = []
   @Published private(set) var lastLatency: String = ""
   @Published private(set) var profileDaysLeft: Int? = ProvisioningInfo.daysLeft()
+  /// Server voices (filled by `requestVoices()`); empty until the server answers.
+  @Published private(set) var voiceEngines: [VoiceEngine] = []
+  /// Shown under the voice pickers ("Loading Ming...", errors).
+  @Published private(set) var voiceStatus = ""
+  private var previewReq = ""
+  private var selectedEngine = ""
 
   let server: ServerLink
   let glasses = GlassesManager()
@@ -66,9 +85,6 @@ final class AppModel: ObservableObject {
     started = true
     applySettings()
     AudioSessionController.shared.prepare()
-    AudioSessionController.shared.onRouteOrInterruptionChange = { [weak self] in
-      self?.listener.routeChanged()
-    }
     wire()
     glasses.start()
     server.start()
@@ -93,6 +109,47 @@ final class AppModel: ObservableObject {
     speaker.configure(voiceIdentifier: settings.voiceIdentifier, rate: settings.speechRate)
     server.update(settings: settings)
     refreshListening()
+    selectEngineIfNeeded()
+  }
+
+  /// Keep the chosen engine loaded on the server (it unloads every other engine).
+  private func selectEngineIfNeeded(force: Bool = false) {
+    guard settings.usesServerVoice, server.isConnected, force || selectedEngine != settings.engine else { return }
+    selectedEngine = settings.engine
+    trace("selectVoice \(settings.engine)")
+    server.send(["t": "selectVoice", "engine": settings.engine])
+  }
+
+  /// What the server should speak with (NSNull = the phone speaks the text itself).
+  private var voicePayload: Any {
+    guard settings.usesServerVoice else { return NSNull() }
+    return ["engine": settings.engine, "voice": settings.serverVoice ?? "", "speed": settings.serverSpeed ?? 1.0]
+  }
+
+  // MARK: - Voices (Settings screen)
+
+  func requestVoices() {
+    server.send(["t": "voices"])
+  }
+
+  /// Settings closed (saved or cancelled): make sure the saved engine is the loaded one again.
+  func settingsClosed() {
+    selectEngineIfNeeded()
+  }
+
+  /// Play a sample of a server voice. Loading an engine can take up to a minute the first time.
+  func previewServerVoice(engine: String, voice: String, speed: Double) {
+    let name = voiceEngines.first { $0.id == engine }?.name ?? engine
+    guard server.isConnected else {
+      voiceStatus = "Not connected to the server."
+      return
+    }
+    previewReq = UUID().uuidString
+    speaker.stop()
+    selectedEngine = engine
+    voiceStatus = "Loading \(name)..."
+    trace("preview \(engine)/\(voice) speed=\(speed)")
+    server.send(["t": "preview", "reqId": previewReq, "engine": engine, "voice": voice, "speed": speed])
   }
 
   /// Diagnostics: mirrored to the server log (journalctl --user -u sakuvision).
@@ -119,7 +176,17 @@ final class AppModel: ObservableObject {
     speaker.onFinished = { [weak self] _ in self?.answerSpoken() }
 
     server.onMessage = { [weak self] msg in self?.serverMessage(msg) }
-    server.onConnected = { [weak self] in self?.sendState() }
+    server.onConnected = { [weak self] in
+      self?.sendState()
+      self?.selectEngineIfNeeded(force: true)
+    }
+    AudioSessionController.shared.onRouteOrInterruptionChange = { [weak self] in
+      guard let self else { return }
+      self.listener.routeChanged()
+      let s = AVAudioSession.sharedInstance()
+      self.trace("audio route in=[\(s.currentRoute.inputs.map { $0.portName }.joined(separator: ","))] "
+        + "out=[\(s.currentRoute.outputs.map { "\($0.portType.rawValue):\($0.portName)" }.joined(separator: ","))]")
+    }
   }
 
   // MARK: - Listening policy
@@ -292,10 +359,10 @@ final class AppModel: ObservableObject {
           try? await Task.sleep(nanoseconds: 50_000_000)
         }
         guard let self, self.currentAskID == id else { return }
-        self.server.send(["t": "ask", "id": id, "text": text, "useFrame": useFrame])
+        self.server.send(["t": "ask", "id": id, "text": text, "useFrame": useFrame, "voice": self.voicePayload])
       }
     } else {
-      server.send(["t": "ask", "id": id, "text": text, "useFrame": useFrame])
+      server.send(["t": "ask", "id": id, "text": text, "useFrame": useFrame, "voice": voicePayload])
     }
     frameSentForWake = false
     armedUntil = .distantPast
@@ -344,7 +411,9 @@ final class AppModel: ObservableObject {
         transcript[last].text += " " + text
       }
       if phase != .speaking { set(.speaking) }
-      speaker.enqueue(id: id, seq: seq, text: text)
+      let audio = (m["audio"] as? String).flatMap { Data(base64Encoded: $0) }
+      if audio == nil && settings.usesServerVoice { trace("say seq=\(seq) came without server audio") }
+      speaker.enqueue(id: id, seq: seq, text: text, audio: audio)
     case "working":
       guard id == currentAskID else { return }
       startWatchdog(seconds: 180)  // tool work can take a while
@@ -366,6 +435,32 @@ final class AppModel: ObservableObject {
         transcript.append(Line(fromUser: false, text: text))
         speaker.sayLocal(text)
         set(.speaking)
+      }
+    case "voices":
+      let list = (m["engines"] as? [[String: Any]]) ?? []
+      voiceEngines = list.compactMap { e in
+        guard let id = e["id"] as? String else { return nil }
+        let voices = ((e["voices"] as? [[String: Any]]) ?? []).compactMap { v -> VoiceEngine.Voice? in
+          guard let vid = v["id"] as? String else { return nil }
+          return VoiceEngine.Voice(id: vid, name: (v["name"] as? String) ?? vid)
+        }
+        return VoiceEngine(id: id, name: (e["name"] as? String) ?? id, device: (e["device"] as? String) ?? "",
+                           voices: voices, running: (e["state"] as? String) == "running")
+      }
+      if (m["ok"] as? Bool) == false { voiceStatus = "Voice server (saku-server) is not reachable." }
+      trace("voices: \(voiceEngines.map { $0.id + ($0.running ? "*" : "") }.joined(separator: ","))")
+    case "voiceSelected":
+      let ok = (m["ok"] as? Bool) ?? false
+      trace("voiceSelected \(m["engine"] as? String ?? "?") ok=\(ok) \(ok ? "" : (m["error"] as? String ?? ""))")
+      if !ok { voiceStatus = "Couldn't load \(m["engine"] as? String ?? "voice"): \(m["error"] as? String ?? "")" }
+    case "preview":
+      guard (m["reqId"] as? String) == previewReq else { return }
+      if let b64 = m["audio"] as? String, let data = Data(base64Encoded: b64) {
+        voiceStatus = ""
+        speaker.previewAudio(data)
+      } else {
+        voiceStatus = "That voice didn't load. Check the server log."
+        trace("preview failed")
       }
     default:
       break

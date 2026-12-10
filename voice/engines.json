@@ -1,0 +1,120 @@
+{
+ "kokoro": {
+  "name": "Kokoro 82M",
+  "device": "GPU",
+  "python": "D:\\SakuVoice\\venv-kokoro\\Scripts\\python.exe",
+  "worker": "D:\\SakuVoice\\gateway\\worker_kokoro.py",
+  "default_voice": "af_heart",
+  "start_timeout": 180,
+  "voices": [
+   {
+    "id": "af_heart",
+    "name": "Heart (US F)"
+   },
+   {
+    "id": "af_bella",
+    "name": "Bella (US F)"
+   },
+   {
+    "id": "af_nicole",
+    "name": "Nicole (US F)"
+   },
+   {
+    "id": "af_aoede",
+    "name": "Aoede (US F)"
+   },
+   {
+    "id": "af_kore",
+    "name": "Kore (US F)"
+   },
+   {
+    "id": "af_sarah",
+    "name": "Sarah (US F)"
+   },
+   {
+    "id": "af_nova",
+    "name": "Nova (US F)"
+   },
+   {
+    "id": "af_sky",
+    "name": "Sky (US F)"
+   },
+   {
+    "id": "af_alloy",
+    "name": "Alloy (US F)"
+   },
+   {
+    "id": "af_jessica",
+    "name": "Jessica (US F)"
+   },
+   {
+    "id": "af_river",
+    "name": "River (US F)"
+   },
+   {
+    "id": "am_michael",
+    "name": "Michael (US M)"
+   },
+   {
+    "id": "am_fenrir",
+    "name": "Fenrir (US M)"
+   },
+   {
+    "id": "am_puck",
+    "name": "Puck (US M)"
+   },
+   {
+    "id": "am_echo",
+    "name": "Echo (US M)"
+   },
+   {
+    "id": "am_eric",
+    "name": "Eric (US M)"
+   },
+   {
+    "id": "am_liam",
+    "name": "Liam (US M)"
+   },
+   {
+    "id": "am_onyx",
+    "name": "Onyx (US M)"
+   },
+   {
+    "id": "am_adam",
+    "name": "Adam (US M)"
+   },
+   {
+    "id": "bf_emma",
+    "name": "Emma (UK F)"
+   },
+   {
+    "id": "bf_isabella",
+    "name": "Isabella (UK F)"
+   },
+   {
+    "id": "bf_alice",
+    "name": "Alice (UK F)"
+   },
+   {
+    "id": "bf_lily",
+    "name": "Lily (UK F)"
+   },
+   {
+    "id": "bm_george",
+    "name": "George (UK M)"
+   },
+   {
+    "id": "bm_fable",
+    "name": "Fable (UK M)"
+   },
+   {
+    "id": "bm_lewis",
+    "name": "Lewis (UK M)"
+   },
+   {
+    "id": "bm_daniel",
+    "name": "Daniel (UK M)"
+   }
+  ]
+ }
+}

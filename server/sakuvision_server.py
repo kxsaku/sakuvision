@@ -40,6 +40,10 @@ ROTATE_TOKENS = 600_000       # rotate early if the context gets this big
 ALLOWED_NETS = [ipaddress.ip_network(n) for n in
                 ("127.0.0.0/8", "::1/128", "100.64.0.0/10", "fd7a:115c:a1e0::/48")]
 WEBHOOKS = Path.home() / ".config/saku-discord/webhooks.json"
+# SakuVoice gateway on saku-server (GPU text-to-speech, one engine loaded at a time).
+VOICE_URL = os.environ.get("SAKUVISION_VOICE_URL", "http://192.168.10.36:18791")
+VOICE_SAY_TIMEOUT = 8.0       # per sentence; past this the phone speaks it with the iPhone voice
+VOICE_COLD_TIMEOUT = 240.0    # preview / select may have to load a model first
 
 log = logging.getLogger("sakuvision")
 
@@ -129,8 +133,57 @@ async def alert(key: str, text: str, every: float = 6 * 3600) -> None:
 
 
 # ── Claude worker ──────────────────────────────────────────────────────────
+class Voice:
+    """Client for the SakuVoice gateway. Every failure returns None (the phone then falls back
+    to its own voice), never raises into the answer path."""
+
+    def __init__(self) -> None:
+        self.http: ClientSession | None = None
+
+    def _s(self) -> ClientSession:
+        if self.http is None or self.http.closed:
+            self.http = ClientSession()
+        return self.http
+
+    async def synth(self, engine: str, voice: str, text: str, speed: float, timeout: float) -> bytes | None:
+        t0 = time.monotonic()
+        try:
+            async with self._s().post(f"{VOICE_URL}/synth", json={
+                    "engine": engine, "voice": voice, "text": text, "speed": speed, "format": "mp3"},
+                    timeout=ClientTimeout(total=timeout)) as r:
+                if r.status != 200:
+                    log.warning("voice %s/%s HTTP %s: %s", engine, voice, r.status, (await r.text())[:200])
+                    return None
+                b = await r.read()
+                log.info("voice %s/%s %dch -> %d B in %d ms", engine, voice, len(text), len(b),
+                         (time.monotonic() - t0) * 1000)
+                return b
+        except Exception as e:
+            log.warning("voice %s/%s failed after %d ms: %r", engine, voice, (time.monotonic() - t0) * 1000, e)
+            return None
+
+    async def get(self, path: str, timeout: float = 5.0) -> dict | None:
+        try:
+            async with self._s().get(f"{VOICE_URL}{path}", timeout=ClientTimeout(total=timeout)) as r:
+                return await r.json()
+        except Exception as e:
+            log.warning("voice GET %s failed: %r", path, e)
+            return None
+
+    async def post(self, path: str, body: dict, timeout: float) -> dict | None:
+        try:
+            async with self._s().post(f"{VOICE_URL}{path}", json=body, timeout=ClientTimeout(total=timeout)) as r:
+                return await r.json()
+        except Exception as e:
+            log.warning("voice POST %s failed: %r", path, e)
+            return None
+
+
+voice = Voice()
+
+
 class Turn:
-    def __init__(self, tid: str, sink) -> None:
+    def __init__(self, tid: str, sink, vo: dict | None = None) -> None:
         self.id = tid
         self.sink = sink              # async callable(dict)
         self.split = Splitter()
@@ -140,6 +193,10 @@ class Turn:
         self.full = ""
         self.done = asyncio.Event()
         self.cancelled = False
+        # server voice: {"engine","voice","speed"}; engine "" / missing = phone speaks the text itself
+        self.vo = vo if vo and vo.get("engine") else None
+        self.last_send: asyncio.Task | None = None
+        self.audio_first_ms: int | None = None
 
     async def say(self, sentences: list[str]) -> None:
         for s in sentences:
@@ -147,8 +204,35 @@ class Turn:
                 return
             if self.first_ms is None:
                 self.first_ms = int((time.monotonic() - self.t0) * 1000)
-            await self.sink({"t": "say", "id": self.id, "seq": self.seq, "text": s})
+            seq = self.seq
             self.seq += 1         # seq starts at 0 (the app speaks 0, 1, 2 ... in order)
+            if not self.vo:
+                await self.sink({"t": "say", "id": self.id, "seq": seq, "text": s})
+                continue
+            # Synthesize every sentence as soon as it exists (in parallel with Claude still
+            # writing), but deliver strictly in order: each send waits for the previous one.
+            audio = asyncio.create_task(voice.synth(self.vo["engine"], self.vo.get("voice", ""), s,
+                                                    float(self.vo.get("speed") or 1.0), VOICE_SAY_TIMEOUT))
+            self.last_send = asyncio.create_task(self._deliver(self.last_send, seq, s, audio))
+
+    async def _deliver(self, prev: asyncio.Task | None, seq: int, text: str, audio: asyncio.Task) -> None:
+        if prev:
+            await asyncio.gather(prev, return_exceptions=True)
+        b = await audio
+        if self.cancelled:
+            return
+        msg = {"t": "say", "id": self.id, "seq": seq, "text": text}
+        if b:
+            msg["audio"] = base64.b64encode(b).decode()
+            msg["fmt"] = "mp3"
+            if self.audio_first_ms is None:
+                self.audio_first_ms = int((time.monotonic() - self.t0) * 1000)
+        await self.sink(msg)
+
+    async def drained(self) -> None:
+        """Wait until every sentence (with its audio) has been sent."""
+        if self.last_send:
+            await asyncio.gather(self.last_send, return_exceptions=True)
 
 
 class Worker:
@@ -315,13 +399,18 @@ class Worker:
             elif t and not t.cancelled:
                 self.limit_until = None
                 await t.say(t.split.flush())
+                await t.drained()
+                ms = int((time.monotonic() - t.t0) * 1000)
+                if t.vo:
+                    log.info("turn %s first text %s ms, first audio %s ms, total %s ms (%s)", t.id, t.first_ms,
+                             t.audio_first_ms, ms, t.vo.get("engine"))
                 await t.sink({"t": "done", "id": t.id, "text": speakable(t.full),
-                              "firstMs": t.first_ms,
-                              "ms": int((time.monotonic() - t.t0) * 1000)})
+                              "firstMs": t.audio_first_ms or t.first_ms, "textFirstMs": t.first_ms,
+                              "ms": ms})
             if t:
                 t.done.set()
 
-    async def ask(self, tid: str, text: str, jpeg: bytes | None, sink) -> None:
+    async def ask(self, tid: str, text: str, jpeg: bytes | None, sink, vo: dict | None = None) -> None:
         # one answer at a time; a new ask cancels the running one
         if self.turn and not self.turn.done.is_set():
             await self.cancel(self.turn.id)
@@ -334,7 +423,9 @@ class Worker:
                     "type": "base64", "media_type": "image/jpeg",
                     "data": base64.b64encode(jpeg).decode()}})
             content.append({"type": "text", "text": text or "(no words, just look)"})
-            self.turn = Turn(tid, sink)
+            self.turn = Turn(tid, sink, vo)
+            if self.turn.vo:   # GPU leaves idle clocks while Claude thinks
+                asyncio.create_task(voice.post("/warm", {"engine": self.turn.vo["engine"]}, 10))
             await self._send({"type": "user", "message": {"role": "user", "content": content},
                               "parent_tool_use_id": None})
             log.info("ask %s img=%s: %s", tid, bool(jpeg), text[:120])
@@ -453,7 +544,7 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
                     jpeg = hub.frame[1]
                     hub.frame = None      # used once; never leak into a later question
                 try:
-                    await hub.worker.ask(tid, (j.get("text") or "").strip(), jpeg, sink)
+                    await hub.worker.ask(tid, (j.get("text") or "").strip(), jpeg, sink, j.get("voice"))
                 except Exception as e:
                     log.exception("ask failed")
                     await sink({"t": "error", "id": tid, "text": "I couldn't reach my brain process. Try again."})
@@ -468,6 +559,27 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
                 hub.glasses = j.get("glasses") or {}
             elif t == "ping":
                 await ws.send_json({"t": "pong"})
+            elif t == "voices":
+                v = await voice.get("/voices")
+                await sink({"t": "voices", "ok": v is not None, "engines": (v or {}).get("engines", []),
+                            "active": (v or {}).get("active")})
+            elif t == "selectVoice" and j.get("engine"):
+                # load the chosen engine now (and unload the others) so the first answer is fast
+                async def _select(engine: str) -> None:
+                    t0 = time.monotonic()
+                    r = await voice.post("/select", {"engine": engine}, VOICE_COLD_TIMEOUT)
+                    log.info("selectVoice %s -> %s in %d ms", engine, r, (time.monotonic() - t0) * 1000)
+                    await sink({"t": "voiceSelected", "engine": engine, "ok": bool(r and r.get("ok")),
+                                "error": (r or {}).get("error", "voice server unreachable")})
+                asyncio.create_task(_select(j["engine"]))
+            elif t == "preview" and j.get("engine"):
+                async def _preview(j: dict) -> None:
+                    b = await voice.synth(j["engine"], j.get("voice", ""), j.get("text") or
+                                          "Hi, I'm your SakuVision voice. This is how I'll sound in your glasses.",
+                                          float(j.get("speed") or 1.0), VOICE_COLD_TIMEOUT)
+                    await sink({"t": "preview", "reqId": j.get("reqId"), "ok": b is not None,
+                                **({"audio": base64.b64encode(b).decode(), "fmt": "mp3"} if b else {})})
+                asyncio.create_task(_preview(j))
     finally:
         hub.clients.discard(ws)
         log.info("client gone (%d)", len(hub.clients))

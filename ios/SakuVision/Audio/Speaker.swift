@@ -2,7 +2,9 @@ import AVFoundation
 import Combine
 
 /// Speaks server sentences as they stream in, strictly in `seq` order, through the
-/// shared audio session (the glasses speakers when connected).
+/// shared audio session (the glasses speakers when connected). A sentence that comes with
+/// server audio (MP3 from the SakuVoice GPU voices) is played as-is; one without audio is
+/// spoken with the on-device iPhone voice. One sentence plays at a time.
 @MainActor
 final class Speaker: NSObject, ObservableObject {
   @Published private(set) var isSpeaking = false
@@ -15,11 +17,18 @@ final class Speaker: NSObject, ObservableObject {
   private(set) var spokenText = ""
   private(set) var speakingSince = Date.distantPast
 
+  private struct Item {
+    let text: String
+    let audio: Data?
+  }
+
   private let synth = AVSpeechSynthesizer()
+  private var player: AVAudioPlayer?
+  private var utterance: AVSpeechUtterance?
   private var answerID: String?
-  private var pending: [Int: String] = [:]
+  private var pending: [Int: Item] = [:]
   private var nextSeq = 0
-  private var inFlight = 0
+  private var busy = false
   private var answerDone = false
   private var voice: AVSpeechSynthesisVoice?
   private var rate: Float = AVSpeechUtteranceDefaultSpeechRate
@@ -58,9 +67,9 @@ final class Speaker: NSObject, ObservableObject {
   }
 
   /// A sentence for answer `id`. A new id drops whatever was playing.
-  func enqueue(id: String, seq: Int, text: String) {
+  func enqueue(id: String, seq: Int, text: String, audio: Data? = nil) {
     if answerID != id { reset(for: id) }
-    pending[seq] = text
+    pending[seq] = Item(text: text, audio: audio)
     drain()
   }
 
@@ -69,6 +78,13 @@ final class Speaker: NSObject, ObservableObject {
     guard answerID == id else { return }
     answerDone = true
     finishIfIdle()
+  }
+
+  /// Settings screen: play a server-voice sample (MP3), cutting off any earlier sample.
+  func previewAudio(_ data: Data) {
+    reset(for: "preview-\(UUID().uuidString)")
+    pending[0] = Item(text: "(voice sample)", audio: data)
+    drain()
   }
 
   /// Settings screen: play a short sample in a given voice, cutting off any earlier sample.
@@ -90,51 +106,79 @@ final class Speaker: NSObject, ObservableObject {
 
   func stop() {
     if isSpeaking { onLog?("speaker stop()") }
-    synth.stopSpeaking(at: .immediate)
+    halt()
     answerID = nil
     spokenText = ""
     pending.removeAll()
-    inFlight = 0
     isSpeaking = false
   }
 
-  private func reset(for id: String) {
+  private func halt() {
+    utterance = nil
     synth.stopSpeaking(at: .immediate)
+    player?.stop()
+    player = nil
+    busy = false
+  }
+
+  private func reset(for id: String) {
+    halt()
     answerID = id
     spokenText = ""
     pending.removeAll()
     nextSeq = 0
-    inFlight = 0
     answerDone = false
   }
 
   private func drain() {
-    while let text = pending.removeValue(forKey: nextSeq) {
-      nextSeq += 1
-      let u = AVSpeechUtterance(string: text)
-      u.voice = voice
-      u.rate = rate
-      u.prefersAssistiveTechnologySettings = false
-      inFlight += 1
-      if !isSpeaking { speakingSince = Date() }
-      isSpeaking = true
-      spokenText += " " + text
-      let route = AVAudioSession.sharedInstance().currentRoute.outputs.map { "\($0.portType.rawValue):\($0.portName)" }.joined(separator: ",")
-      onLog?("speak seq=\(nextSeq - 1) out=[\(route)] voice=\(voice?.identifier ?? "nil") \"\(text.prefix(60))\"")
-      synth.speak(u)
+    guard !busy, let item = pending.removeValue(forKey: nextSeq) else { return }
+    let seq = nextSeq
+    nextSeq += 1
+    busy = true
+    if !isSpeaking { speakingSince = Date() }
+    isSpeaking = true
+    spokenText += " " + item.text
+    let route = AVAudioSession.sharedInstance().currentRoute.outputs.map { "\($0.portType.rawValue):\($0.portName)" }
+      .joined(separator: ",")
+    if let audio = item.audio {
+      do {
+        let p = try AVAudioPlayer(data: audio, fileTypeHint: AVFileType.mp3.rawValue)
+        p.delegate = self
+        p.prepareToPlay()
+        player = p
+        if p.play() {
+          onLog?(String(format: "play seq=%d out=[%@] server audio %d B %.1fs \"%@\"", seq, route, audio.count,
+                        p.duration, String(item.text.prefix(80))))
+          return
+        }
+        onLog?("play seq=\(seq) failed to start (\(audio.count) B), using iPhone voice")
+      } catch {
+        onLog?("play seq=\(seq) decode failed: \(error.localizedDescription), using iPhone voice")
+      }
+      player = nil
     }
+    let u = AVSpeechUtterance(string: item.text)
+    u.voice = voice
+    u.rate = rate
+    u.prefersAssistiveTechnologySettings = false
+    utterance = u
+    onLog?("speak seq=\(seq) out=[\(route)] iPhone voice=\(voice?.identifier ?? "nil") \"\(item.text.prefix(80))\"")
+    synth.speak(u)
   }
 
   private func finishIfIdle() {
-    guard inFlight == 0, answerDone, let id = answerID else { return }
+    guard !busy, pending.isEmpty, answerDone, let id = answerID else { return }
     isSpeaking = false
     answerID = nil
     onFinished?(id)
   }
 
-  fileprivate func utteranceEnded() {
-    inFlight = max(0, inFlight - 1)
-    if inFlight == 0 {
+  fileprivate func itemEnded() {
+    busy = false
+    utterance = nil
+    player = nil
+    drain()
+    if !busy {
       if pending.isEmpty && !answerDone {
         // Waiting for more sentences from the server.
         isSpeaking = false
@@ -144,20 +188,39 @@ final class Speaker: NSObject, ObservableObject {
   }
 }
 
+extension Speaker: AVAudioPlayerDelegate {
+  nonisolated func audioPlayerDidFinishPlaying(_ p: AVAudioPlayer, successfully flag: Bool) {
+    Task { @MainActor in
+      guard p === self.player else { return }
+      if !flag { self.onLog?("server audio ended unsuccessfully") }
+      self.itemEnded()
+    }
+  }
+
+  nonisolated func audioPlayerDecodeErrorDidOccur(_ p: AVAudioPlayer, error: Error?) {
+    Task { @MainActor in
+      guard p === self.player else { return }
+      self.onLog?("server audio decode error: \(error?.localizedDescription ?? "?")")
+      self.itemEnded()
+    }
+  }
+}
+
 extension Speaker: AVSpeechSynthesizerDelegate {
   nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
-    Task { @MainActor in self.onLog?("utterance started") }
+    // (no log: "speak seq=" already marks the start)
   }
 
   nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
     Task { @MainActor in
-      self.onLog?("utterance finished")
-      self.utteranceEnded()
+      // previews are spoken outside the queue; only queued sentences advance it
+      guard utterance === self.utterance else { return }
+      self.itemEnded()
     }
   }
 
   nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
     // stop()/reset() already cleared the counters.
-    Task { @MainActor in self.onLog?("utterance cancelled") }
+    // (stop()/reset() already logged and cleared the queue)
   }
 }

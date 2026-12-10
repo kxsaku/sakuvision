@@ -54,23 +54,54 @@ struct SettingsView: View {
             title: "Camera stays on for", value: $draft.cameraIdleSeconds, range: 0...120, step: 5, unit: "s")
         }
 
-        Section("Voice") {
-          Picker("Voice", selection: $draft.voiceIdentifier) {
-            Text("Best available").tag("")
-            ForEach(voices, id: \.identifier) { v in
-              Text("\(v.name) (\(qualityName(v.quality)))").tag(v.identifier)
+        Section {
+          Picker("Voice engine", selection: engineBinding) {
+            ForEach(model.voiceEngines) { e in
+              Text("\(e.name) (\(e.device))").tag(e.id)
             }
+            if draft.engine != "iphone" && !model.voiceEngines.contains(where: { $0.id == draft.engine }) {
+              Text(draft.engine.capitalized).tag(draft.engine)
+            }
+            Text("iPhone (on-device)").tag("iphone")
           }
-          .onChange(of: draft.voiceIdentifier) { _, id in
-            model.speaker.preview(voiceIdentifier: id, rate: draft.speechRate)
+          if draft.usesServerVoice {
+            let serverVoices = model.voiceEngines.first { $0.id == draft.engine }?.voices ?? []
+            Picker("Voice", selection: serverVoiceBinding) {
+              ForEach(serverVoices) { v in Text(v.name).tag(v.id) }
+              if serverVoices.isEmpty { Text("Default").tag("") }
+            }
+            Button("Play sample") { previewServer() }
+            LabeledSlider(
+              title: "Speed",
+              value: Binding(get: { draft.serverSpeed ?? 1.0 }, set: { draft.serverSpeed = $0 }),
+              range: 0.7...1.4, step: 0.05, unit: "x")
+          } else {
+            Picker("Voice", selection: $draft.voiceIdentifier) {
+              Text("Best available").tag("")
+              ForEach(voices, id: \.identifier) { v in
+                Text("\(v.name) (\(qualityName(v.quality)))").tag(v.identifier)
+              }
+            }
+            .onChange(of: draft.voiceIdentifier) { _, id in
+              model.speaker.preview(voiceIdentifier: id, rate: draft.speechRate)
+            }
+            Button("Play sample") {
+              model.speaker.preview(voiceIdentifier: draft.voiceIdentifier, rate: draft.speechRate)
+            }
+            LabeledSlider(
+              title: "Speed",
+              value: Binding(get: { Double(draft.speechRate) }, set: { draft.speechRate = Float($0) }),
+              range: 0.4...0.65, step: 0.01, unit: "")
           }
-          Button("Play sample") {
-            model.speaker.preview(voiceIdentifier: draft.voiceIdentifier, rate: draft.speechRate)
+          if !model.voiceStatus.isEmpty {
+            Text(model.voiceStatus).font(.footnote).foregroundStyle(.secondary)
           }
-          LabeledSlider(
-            title: "Speed",
-            value: Binding(get: { Double(draft.speechRate) }, set: { draft.speechRate = Float($0) }),
-            range: 0.4...0.65, step: 0.01, unit: "")
+        } header: {
+          Text("Voice")
+        } footer: {
+          Text(
+            "GPU and CPU voices run on saku-server. Only the selected engine is loaded; switching unloads the others. The first sample after switching can take up to a minute while the model loads."
+          )
         }
 
         Section("Glasses") {
@@ -100,8 +131,41 @@ struct SettingsView: View {
       .onAppear {
         draft = model.settings
         voices = Speaker.availableVoices()
+        model.requestVoices()
       }
+      .onDisappear { model.settingsClosed() }
     }
+  }
+
+  private var engineBinding: Binding<String> {
+    Binding(
+      get: { draft.engine },
+      set: { new in
+        guard new != draft.engine else { return }
+        draft.voiceEngine = new
+        draft.serverVoice = nil
+        if new == "iphone" {
+          model.speaker.preview(voiceIdentifier: draft.voiceIdentifier, rate: draft.speechRate)
+        } else {
+          previewServer()
+        }
+      })
+  }
+
+  private var serverVoiceBinding: Binding<String> {
+    Binding(
+      get: {
+        draft.serverVoice ?? model.voiceEngines.first { $0.id == draft.engine }?.voices.first?.id ?? ""
+      },
+      set: { new in
+        draft.serverVoice = new
+        previewServer()
+      })
+  }
+
+  private func previewServer() {
+    let voice = draft.serverVoice ?? model.voiceEngines.first { $0.id == draft.engine }?.voices.first?.id ?? ""
+    model.previewServerVoice(engine: draft.engine, voice: voice, speed: draft.serverSpeed ?? 1.0)
   }
 
   private func qualityName(_ q: AVSpeechSynthesisVoiceQuality) -> String {
