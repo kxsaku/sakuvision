@@ -104,8 +104,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release delete latest --yes --cleanup-tag || true
-          gh release create latest SakuVision.ipa SakuVision.ipa.sha256 \
-            --title "SakuVision build ${{ github.run_number }}" \
-            --notes "Unsigned build from ${{ github.sha }}. Signed and installed by the SakuVision server." \
-            --target "${{ github.sha }}"
+          # GitHub sometimes answers HTTP 500 here (Dec 10, build 14): retry a few times.
+          for i in 1 2 3 4 5; do
+            gh release delete latest --yes --cleanup-tag || true
+            sleep 5
+            if gh release create latest SakuVision.ipa SakuVision.ipa.sha256 \
+              --title "SakuVision build ${{ github.run_number }}" \
+              --notes "Unsigned build from ${{ github.sha }}. Signed and installed by the SakuVision server." \
+              --target "${{ github.sha }}"; then exit 0; fi
+            echo "release attempt $i failed, retrying"; sleep 15
+          done
+          exit 1
