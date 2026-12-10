@@ -77,7 +77,11 @@ final class AppModel: ObservableObject {
   private var started = false
 
   init() {
-    let s = AppSettings.load()
+    var s = AppSettings.load()
+    if s.silenceSeconds < 0.85 {   // 0.6 (old default) ended sentences at natural pauses
+      s.silenceSeconds = 0.9
+      s.save()
+    }
     settings = s
     server = ServerLink(settings: s)
   }
@@ -187,6 +191,7 @@ final class AppModel: ObservableObject {
     AudioSessionController.shared.onRouteOrInterruptionChange = { [weak self] in
       guard let self else { return }
       self.listener.routeChanged()
+      self.speaker.routeChanged()
       let s = AVAudioSession.sharedInstance()
       self.trace("audio route in=[\(s.currentRoute.inputs.map { $0.portName }.joined(separator: ","))] "
         + "out=[\(s.currentRoute.outputs.map { "\($0.portType.rawValue):\($0.portName)" }.joined(separator: ","))]")
@@ -275,8 +280,14 @@ final class AppModel: ObservableObject {
     guard settings.useCamera, server.isConnected, !photoInFlight else { return }
     photoInFlight = true
     trace("photo: taking (\(reason))")
+    // Taking the photo briefly interrupts the glasses mic; don't treat that gap as the end of
+    // his sentence (it cut him off mid-sentence in build 9).
+    listener.silenceSeconds = settings.silenceSeconds + 1.5
     Task { @MainActor in
-      defer { photoInFlight = false }
+      defer {
+        photoInFlight = false
+        listener.silenceSeconds = settings.silenceSeconds
+      }
       guard let p = await glasses.capturePhotoJPEG(timeout: 5) else { return }
       lastPhotoAt = Date()
       photoUnused = true
@@ -287,8 +298,7 @@ final class AppModel: ObservableObject {
 
   private func speechStarted(_ text: String) {
     bargeInIfNeeded(text)
-    // He has started asking (and is aiming / pointing by now): take the sharp photo.
-    if phase == .listening, Date().timeIntervalSince(lastPhotoAt) > 1.5 { takePhoto("speech started") }
+
     // A follow-up question (no new tap) also gets a fresh picture.
     if phase == .listening, !frameSentForWake, !frameInFlight {
       trace("follow-up: grabbing a frame")
@@ -318,6 +328,10 @@ final class AppModel: ObservableObject {
 
   private func partialHeard(_ text: String) {
     bargeInIfNeeded(text)
+    // A sharp still photo only when he asks about what he sees; everything else uses video frames.
+    if phase == .listening, !photoInFlight, !photoUnused, AppModel.wantsPhoto(text) {
+      takePhoto("asked to look: \"\(text.suffix(40))\"")
+    }
     // Wake-word mode: start the camera as soon as the wake word is heard.
     if settings.wakeWordMode, phase == .idle, !frameSentForWake, AppModel.stripWakeWord(text) != nil {
       sendFrameEarly()
@@ -354,6 +368,23 @@ final class AppModel: ObservableObject {
     return Double(overlap) / Double(h.count) >= 0.5
   }
 
+  /// Does this question ask about what he is looking at / pointing at (full photo), rather
+  /// than something where a live video frame is enough?
+  static func wantsPhoto(_ text: String) -> Bool {
+    let t = text.lowercased().replacingOccurrences(of: "\u{2019}", with: "'")
+    let patterns = [
+      #"what (am|are) (i|we) (looking|pointing|holding|seeing)"#,
+      #"what('s| is) (this|that|it|here|in front)"#,
+      #"\b(look|looking) at\b"#, #"\bcheck (out )?(what|this|that|it)\b"#,
+      #"what do you see"#, #"(can|do) you see"#, #"what can you see"#,
+      #"take a (picture|photo|pic|shot)"#, #"(picture|photo) of"#,
+      #"\bread (this|that|it|the)\b"#, #"what does (this|that|it) say"#,
+      #"in front of me"#, #"\bidentify\b"#, #"what (kind|type|brand|model|colou?r) (of |is )?"#,
+      #"how many .* (are there|do you see|here)"#, #"\bzoom\b"#,
+    ]
+    return patterns.contains { t.range(of: $0, options: .regularExpression) != nil }
+  }
+
   static func stripWakeWord(_ text: String) -> String? {
     let lower = text.lowercased()
     for w in AppSettings.wakeWords where lower.hasPrefix(w) {
@@ -379,6 +410,9 @@ final class AppModel: ObservableObject {
     trimTranscript()
     let useFrame = settings.useCamera
     trace("ask frameInFlight=\(frameInFlight) photoInFlight=\(photoInFlight) useFrame=\(useFrame): \"\(text.prefix(80))\"")
+    if useFrame, !photoInFlight, !photoUnused, AppModel.wantsPhoto(text) {
+      takePhoto("asked to look (final words)")
+    }
     Task { @MainActor [weak self] in
       // Wait (up to 4 s) for the photo / first frame that is on its way.
       let deadline = Date().addingTimeInterval(4)

@@ -29,6 +29,25 @@ final class Speaker: NSObject, ObservableObject {
   private var pending: [Int: Item] = [:]
   private var nextSeq = 0
   private var busy = false
+  /// The Bluetooth audio link to the glasses sleeps when nothing plays and takes a moment
+  /// to wake; whatever plays meanwhile is lost. After a quiet spell, play a short silence
+  /// first ("pre-roll") and restart a sentence if the route changes in its first seconds.
+  private var needsPreroll = true
+  private var prerolling = false
+  private var lastOutputEnd = Date.distantPast
+  private var restartedCurrent = false
+  static let prerollSeconds = 0.8
+  private static let silence: Data = {
+    let sr = 24000
+    let n = Int(Double(sr) * Speaker.prerollSeconds)
+    var d = Data()
+    func u32(_ v: UInt32) { var x = v.littleEndian; d.append(Data(bytes: &x, count: 4)) }
+    func u16(_ v: UInt16) { var x = v.littleEndian; d.append(Data(bytes: &x, count: 2)) }
+    d.append("RIFF".data(using: .ascii)!); u32(UInt32(36 + n * 2)); d.append("WAVEfmt ".data(using: .ascii)!)
+    u32(16); u16(1); u16(1); u32(UInt32(sr)); u32(UInt32(sr * 2)); u16(2); u16(16)
+    d.append("data".data(using: .ascii)!); u32(UInt32(n * 2)); d.append(Data(count: n * 2))
+    return d
+  }()
   private var answerDone = false
   private var voice: AVSpeechSynthesisVoice?
   private var rate: Float = AVSpeechUtteranceDefaultSpeechRate
@@ -114,6 +133,8 @@ final class Speaker: NSObject, ObservableObject {
   }
 
   private func halt() {
+    if busy { lastOutputEnd = Date() }
+    prerolling = false
     utterance = nil
     synth.stopSpeaking(at: .immediate)
     player?.stop()
@@ -123,6 +144,7 @@ final class Speaker: NSObject, ObservableObject {
 
   private func reset(for id: String) {
     halt()
+    needsPreroll = Date().timeIntervalSince(lastOutputEnd) > 1.5
     answerID = id
     spokenText = ""
     pending.removeAll()
@@ -131,7 +153,27 @@ final class Speaker: NSObject, ObservableObject {
   }
 
   private func drain() {
-    guard !busy, let item = pending.removeValue(forKey: nextSeq) else { return }
+    guard !busy, pending[nextSeq] != nil else { return }
+    if needsPreroll {
+      needsPreroll = false
+      if let p = try? AVAudioPlayer(data: Speaker.silence, fileTypeHint: AVFileType.wav.rawValue) {
+        p.delegate = self
+        player = p
+        busy = true
+        prerolling = true
+        if !isSpeaking { speakingSince = Date() }
+        isSpeaking = true
+        if p.play() {
+          onLog?(String(format: "pre-roll %.1fs (waking the glasses audio)", Speaker.prerollSeconds))
+          return
+        }
+        busy = false
+        prerolling = false
+        player = nil
+      }
+    }
+    guard let item = pending.removeValue(forKey: nextSeq) else { return }
+    restartedCurrent = false
     let seq = nextSeq
     nextSeq += 1
     busy = true
@@ -173,7 +215,21 @@ final class Speaker: NSObject, ObservableObject {
     onFinished?(id)
   }
 
+  /// The audio route changed. If a sentence just started, play it again from the beginning
+  /// (the start most likely went nowhere while the Bluetooth link was switching).
+  func routeChanged() {
+    guard busy, !prerolling, !restartedCurrent else { return }
+    if let p = player, p.isPlaying, p.currentTime < 3 {
+      restartedCurrent = true
+      let at = p.currentTime
+      p.currentTime = 0
+      onLog?(String(format: "route changed %.1fs into a sentence: restarted it from the beginning", at))
+    }
+  }
+
   fileprivate func itemEnded() {
+    lastOutputEnd = Date()
+    prerolling = false
     busy = false
     utterance = nil
     player = nil

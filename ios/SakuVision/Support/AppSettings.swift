@@ -22,7 +22,7 @@ struct AppSettings: Codable, Equatable {
   var engine: String { (voiceEngine?.isEmpty == false ? voiceEngine : nil) ?? "kokoro" }
   var usesServerVoice: Bool { engine != "iphone" }
   /// Seconds of silence that end an utterance.
-  var silenceSeconds: Double = 0.6
+  var silenceSeconds: Double = 0.9
   /// Keep the glasses camera streaming this long after the last exchange (camera LED + battery).
   var cameraIdleSeconds: Double = 20
   /// After an answer, keep listening this long for a follow-up without a new tap.
