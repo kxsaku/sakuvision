@@ -338,6 +338,7 @@ final class AppModel: ObservableObject {
     LocationService.shared.onLog = { [weak self] in self?.trace($0) }
     AudioSessionController.shared.onBecameActive = { [weak self] in self?.appBecameActive() }
     speaker.beforeSpeaking = { done in AudioSessionController.shared.enterSpeakMode(done: done) }
+    MicKeepAlive.shared.onLog = { [weak self] m in self?.trace(m) }
     listener.onLog = { [weak self] in self?.trace($0) }
     TurnDetector.shared.preload { [weak self] msg in
       Task { @MainActor in self?.trace(msg) }

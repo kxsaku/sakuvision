@@ -130,11 +130,26 @@ final class AudioSessionController {
     // Build 22: never switch with the phone locked / app in the background. The switch restarts
     // the microphone, and iOS refuses to start it in the background (Dec 11 lock test: ~28 s
     // deaf). Locked answers stay in call quality; hearing him matters more.
+    // Build 24 experiment: with the phone locked, switch only if a keep-alive recording is
+    // running (MicKeepAlive), so the app never stops recording across the switch. If it cannot
+    // start, or a locked switch already left the mic deaf this time, stay in call quality.
     let fg = UIApplication.shared.applicationState == .active
-    guard hiFiEnabled, profile == .listen, usingGlassesMic, fg else {
-      if hiFiEnabled, profile == .listen, usingGlassesMic, !fg { onLog?("hi-fi skipped: phone locked / app in background") }
+    guard hiFiEnabled, profile == .listen, usingGlassesMic else {
       done()
       return
+    }
+    if !fg {
+      if hiFiBlockedInBackground {
+        onLog?("hi-fi skipped: phone locked and a locked switch left the mic deaf earlier")
+        done()
+        return
+      }
+      guard MicKeepAlive.shared.start("hi-fi while locked") else {
+        onLog?("hi-fi skipped: phone locked and the keep-alive recording did not start")
+        done()
+        return
+      }
+      onLog?("hi-fi while locked: switching with the keep-alive recording running")
     }
     profile = .speak
     lastSwitchAt = Date()
@@ -158,13 +173,14 @@ final class AudioSessionController {
   /// After the answer (or when interrupted): back to the glasses mic.
   func enterListenMode() {
     guard profile == .speak else { return }
-    if UIApplication.shared.applicationState != .active {
+    if UIApplication.shared.applicationState != .active && !MicKeepAlive.shared.start("switch back while locked") {
       // Locked mid-answer: switching back now would restart the mic in the background, which
       // iOS refuses (deaf). Stay on hi-fi + the iPhone mic until he is back on the app.
       if !heldInSpeakWhileLocked { onLog?("phone locked: staying on hi-fi + iPhone mic (switching back would make the mic deaf)") }
       heldInSpeakWhileLocked = true
       return
     }
+    if UIApplication.shared.applicationState != .active { onLog?("back to glasses mic while locked (keep-alive running)") }
     heldInSpeakWhileLocked = false
     profile = .listen
     lastSwitchAt = Date()
@@ -224,6 +240,7 @@ final class AudioSessionController {
   private func becameActive() {
     if hiFiBlockedInBackground { onLog?("app on screen: hi-fi allowed again") }
     hiFiBlockedInBackground = false
+    MicKeepAlive.shared.stop(after: 2, "app on screen")
     onBecameActive?()
   }
 

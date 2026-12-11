@@ -99,7 +99,8 @@ final class SpeechListener: ObservableObject {
       Task { @MainActor in
         // Only when iOS actually stopped the engine; a running engine needs nothing.
         guard let self, self.shouldRun, self.engine === current, !current.isRunning else { return }
-        self.onLog?("audio engine stopped by iOS (configuration change): restarting microphone")
+        self.onLog?("audio engine stopped by iOS (configuration change): restarting microphone"
+                    + (MicKeepAlive.shared.isRecording ? " [keep-alive still recording]" : ""))
         self.routeChanged()
       }
     }
@@ -189,7 +190,8 @@ final class SpeechListener: ObservableObject {
     } catch {
       let bg = UIApplication.shared.applicationState == .background
       NSLog("[SakuVision] audio engine start failed: \(error.localizedDescription)")
-      onLog?("audio engine start failed\(bg ? " (in background)" : ""): \(error.localizedDescription)")
+      onLog?("audio engine start failed\(bg ? " (in background)" : ""): \(error.localizedDescription)"
+             + (bg ? " [keep-alive recording: \(MicKeepAlive.shared.isRecording ? "yes" : "no")]" : ""))
       let asc = AudioSessionController.shared
       if bg, Date().timeIntervalSince(asc.lastSwitchAt) < 8, !asc.hiFiBlockedInBackground {
         asc.hiFiBlockedInBackground = true
@@ -217,6 +219,11 @@ final class SpeechListener: ObservableObject {
       deafSince = nil
     }
     onLog?("microphone started")
+    if UIApplication.shared.applicationState != .active, MicKeepAlive.shared.isRecording {
+      onLog?("microphone restarted while locked with the keep-alive running")
+      // Back on the glasses mic and running: the keep-alive is no longer needed.
+      if AudioSessionController.shared.profile == .listen { MicKeepAlive.shared.stop(after: 3, "mic back on glasses") }
+    }
     return true
   }
 
