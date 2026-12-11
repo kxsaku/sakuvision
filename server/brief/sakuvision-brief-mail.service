@@ -1,0 +1,10 @@
+[Unit]
+Description=SakuVision morning brief: read Gmail, Proton and Google Calendar (read-only) into ~/.sakuvision/brief-google.json
+
+[Service]
+Type=oneshot
+# claude lives in ~/.local/bin, which the systemd user PATH lacks (Dec 11: rc 127, claude not found)
+Environment=PATH=/home/saku/.local/bin:/home/saku/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/home/saku/sakuvision/server/brief/google_fetch.sh
+TimeoutStartSec=700
+Nice=10

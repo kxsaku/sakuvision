@@ -2,6 +2,10 @@
 # Reads Gmail + Google Calendar through Claude's claude.ai connectors (read-only tools only)
 # and writes ~/.sakuvision/brief-google.json for the morning brief.
 set -u
+if ! command -v claude >/dev/null; then
+  echo "google_fetch: claude not found on PATH ($PATH); nothing fetched" >&2
+  exit 2
+fi
 OUT=~/.sakuvision/brief-google.json; TMP=$OUT.tmp
 NOW_PT=$(TZ=America/Los_Angeles date '+%A %Y-%m-%d %H:%M %Z')
 SINCE_EPOCH=$(date -d '-18 hours' +%s); SINCE_PT=$(TZ=America/Los_Angeles date -d @$SINCE_EPOCH '+%A %Y-%m-%d %H:%M')
@@ -27,7 +31,8 @@ try:
 except Exception:
     d = None
 if not isinstance(d, dict):
-    print(f"google_fetch: no JSON (rc={rc}): {raw[-300:]!r}", file=sys.stderr); sys.exit(1)
+    err = open(tmp + ".err").read()[-300:] if __import__("os").path.exists(tmp + ".err") else ""
+    print(f"google_fetch: no JSON (rc={rc}): {raw[-300:]!r} stderr: {err!r}", file=sys.stderr); sys.exit(1)
 d["generated_at"] = time.time()
 open(out + ".new", "w").write(json.dumps(d, ensure_ascii=False, indent=1))
 import os; os.replace(out + ".new", out); os.chmod(out, 0o600)

@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh the morning brief's mail/calendar data hourly, 3:40-11:40 AM Pacific
+
+[Timer]
+OnCalendar=*-*-* 03..11:40:00 America/Los_Angeles
+Persistent=false
+
+[Install]
+WantedBy=timers.target
