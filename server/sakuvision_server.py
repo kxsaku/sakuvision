@@ -1116,6 +1116,13 @@ def spoof_note() -> str | None:
         return None
     if st.get("state") in (None, "off") or (st.get("deadline") or 0) < time.time():
         return None
+    pid = st.get("holder_pid")
+    try:
+        os.kill(int(pid), 0)   # holder must be alive (a crash/reboot leaves state.json stale)
+    except PermissionError:
+        pass
+    except Exception:
+        return None
     return (f"LOCATION IS SIMULATED: his iPhone is pinned to a fake spot ({st.get('label') or 'unlabelled'}, "
             f"state {st.get('state')}) by spoof.py; this answer is for the fake spot, not where he really is.")
 
