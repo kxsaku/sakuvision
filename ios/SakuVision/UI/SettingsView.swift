@@ -63,9 +63,9 @@ struct SettingsView: View {
             get: { draft.greets }, set: { draft.greetOnWear = $0 }))
           Picker("Thinking sound", selection: Binding(
             get: { draft.thinkingSoundName }, set: { draft.thinkingSound = $0 })) {
-            Text("Pulse").tag("pulse")
-            Text("Glass").tag("glass")
-            Text("Hum").tag("hum")
+            Text("Dark lo-fi").tag("darklofi")
+            Text("Deep purr").tag("deeppurr")
+            Text("Orb").tag("orb")
             Text("Off").tag("off")
           }
           .onChange(of: draft.thinkingSoundName) { _, name in

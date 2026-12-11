@@ -15,9 +15,14 @@ struct AppSettings: Codable, Equatable {
   /// Hi-fi Bluetooth (A2DP) while Claude talks; nil (older settings) = on.
   var hiFiVoice: Bool? = nil
   var usesHiFiVoice: Bool { hiFiVoice ?? true }
-  /// Thinking sound (build 22): "pulse", "glass", "hum" or "off"; nil = pulse.
+  /// Thinking sound: "darklofi", "deeppurr", "orb" or "off"; nil = darklofi.
   var thinkingSound: String? = nil
-  var thinkingSoundName: String { thinkingSound ?? "pulse" }
+  /// Build 23 (Brandon picked "Dark lo-fi" Dec 11): old choices (pulse/glass/hum) fall back to it.
+  static let thinkingSounds = ["darklofi", "deeppurr", "orb", "off"]
+  var thinkingSoundName: String {
+    let s = thinkingSound ?? "darklofi"
+    return AppSettings.thinkingSounds.contains(s) ? s : "darklofi"
+  }
   /// Its loudest volume, 0...1; nil = 0.35.
   var thinkingVolume: Double? = nil
   var thinkingSoundVolume: Double { thinkingVolume ?? 0.35 }

@@ -10,8 +10,8 @@ final class ThinkingSound {
 
   enum Kind: Equatable { case thinking, waiting }
 
-  /// Settings: "pulse", "glass", "hum" or "off".
-  var choice = "pulse"
+  /// Settings: "darklofi", "deeppurr", "orb" or "off" (build 23).
+  var choice = "darklofi"
   /// Settings: 0...1, the loudest it gets.
   var volume: Float = 0.35
   var onLog: ((String) -> Void)?
@@ -76,7 +76,7 @@ final class ThinkingSound {
     DispatchQueue.main.asyncAfter(deadline: .now() + fade + 0.05) { p.stop() }
   }
 
-  /// Settings preview: two seconds of a sound.
+  /// Settings preview: four seconds of a sound.
   func preview(_ name: String, volume: Float) {
     stop(fade: 0.05)
     guard name != "off", let url = Bundle.main.url(forResource: "think-\(name)", withExtension: "wav"),
@@ -85,7 +85,7 @@ final class ThinkingSound {
     p.volume = volume
     p.play()
     player = p
-    DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+    DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
       guard let self, self.player === p, self.playing == nil else { return }
       self.stop(fade: 0.4)
     }
