@@ -656,22 +656,64 @@ GREET_MIN_CONNECTED_S = float(os.environ.get("SAKUVISION_GREET_MIN_CONNECTED", 2
 AUTOHEAL_URL = "http://127.0.0.1:5555/api/autoheal/status"
 AUTOHEAL_KEY_FILE = Path.home() / ".saku-dashboard" / "internal_api.key"
 _don = {"last_on": None, "was_on": None, "connected_at": time.time(), "greeting": False}
+DON_FILE = Path.home() / ".sakuvision" / "last-worn.json"   # survives server restarts
+try:
+    _don["last_on"] = float(json.loads(DON_FILE.read_text())["last_on"])
+except Exception:
+    pass
+
+
+def _save_last_on() -> None:
+    try:
+        DON_FILE.write_text(json.dumps({"last_on": _don["last_on"]}))
+    except Exception as e:
+        log.info("could not save last-worn time (%s)", e)
 
 
 def donned_changed(donned) -> None:
-    """Track the glasses' worn state from the app's state reports; greet on a long-off -> on."""
+    """Track the glasses' worn state from the app's state reports; greet on a long-off -> on.
+    While the app is disconnected the server cannot see the glasses, so a disconnect makes the state
+    unknown (see phone_gone); the first 'on' after reconnecting then counts as putting them on."""
     now = time.time()
     on = donned is True
     was = _don["was_on"]
     _don["was_on"] = on
-    if on and was is not True and _don["last_on"] is not None:
-        off_for = now - _don["last_on"]
-        if off_for >= GREET_AFTER_S:
-            asyncio.create_task(greet(off_for))
+    if on != was:
+        log.info("glasses %s (was %s)", "on" if on else "off/unknown", {True: "on", False: "off", None: "unknown"}[was])
+    if on and was is not True:
+        if _don["last_on"] is None:
+            log.info("glasses on: no greeting (first time seen since the server started)")
         else:
-            log.info("glasses on after %.0f min off: no greeting (under %d min)", off_for / 60, GREET_AFTER_S // 60)
+            off_for = now - _don["last_on"]
+            if off_for >= GREET_AFTER_S:
+                asyncio.create_task(greet_when_settled(off_for))
+            else:
+                log.info("glasses on after %.0f min off: no greeting (under %d min)", off_for / 60, GREET_AFTER_S // 60)
     if on:
+        last = _don["last_on"] or 0
         _don["last_on"] = now
+        if now - last > 60:          # state reports are frequent: write at most once a minute
+            _save_last_on()
+
+
+def phone_gone() -> None:
+    """The phone app disconnected: the worn state is unknown until it reports again."""
+    if _don["was_on"] is True:
+        _don["last_on"] = time.time()
+        _save_last_on()
+    _don["was_on"] = None
+
+
+async def greet_when_settled(off_for: float) -> None:
+    """Right after a reconnect the app's first state may be stale: wait until it has been connected
+    for GREET_MIN_CONNECTED_S, then greet only if the glasses are still on."""
+    wait = GREET_MIN_CONNECTED_S - (time.time() - _don["connected_at"])
+    if wait > 0:
+        await asyncio.sleep(wait + 0.5)
+        if hub.glasses.get("donned") is not True:
+            log.info("glasses on after %.1f h: no greeting (taken off again within %d s)", off_for / 3600, GREET_MIN_CONNECTED_S)
+            return
+    await greet(off_for)
 
 
 async def homelab_status() -> dict | None:
@@ -1016,6 +1058,8 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
         hub.clients.discard(ws)
         if hub.phone is ws:
             hub.phone = None
+        if hub.phone_ws() is None:
+            phone_gone()
         log.info("client gone (%d)", len(hub.clients))
         hub.event("conn", f"client disconnected ({len(hub.clients)} left)")
     return ws
