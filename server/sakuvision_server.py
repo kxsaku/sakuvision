@@ -1104,6 +1104,27 @@ async def internal_look(request: web.Request) -> web.Response:
 
 
 LOCATION_TIMEOUTS = {"where": 15.0, "nearby": 15.0, "route": 20.0}
+SPOOF_STATE = Path.home() / "iphone-location" / "wireless" / "state.json"
+
+
+def spoof_note() -> str | None:
+    """The wireless location spoof (iphone-location/wireless/spoof.py) makes the phone report a FAKE
+    spot; say so on every location answer while one may be active."""
+    try:
+        st = json.loads(SPOOF_STATE.read_text())
+    except Exception:
+        return None
+    if st.get("state") in (None, "off") or (st.get("deadline") or 0) < time.time():
+        return None
+    return (f"LOCATION IS SIMULATED: his iPhone is pinned to a fake spot ({st.get('label') or 'unlabelled'}, "
+            f"state {st.get('state')}) by spoof.py; this answer is for the fake spot, not where he really is.")
+
+
+def with_spoof_note(r: dict) -> dict:
+    n = spoof_note()
+    if n:
+        r["simulated"] = n
+    return r
 
 
 async def internal_location(request: web.Request) -> web.Response:
@@ -1137,10 +1158,11 @@ async def internal_location(request: web.Request) -> web.Response:
             return web.json_response({"ok": False, "error": f"weather service unreachable: {e}"})
         hub.event("location", "Claude checked the weather for his area")
         log.info("location weather: %.0f ms", (time.time() - t0) * 1000)
-        return web.json_response({"ok": True, "note": "Open-Meteo, position rounded to about 1 km; "
-                                  "weather_code is WMO (0 clear, 1-3 partly cloudy/overcast, 45/48 fog, "
-                                  "51-67 drizzle/rain, 71-77 snow, 80-82 showers, 95-99 thunderstorm)",
-                                  "current": w.get("current"), "daily": w.get("daily")})
+        return web.json_response(with_spoof_note({
+            "ok": True, "note": "Open-Meteo, position rounded to about 1 km; "
+            "weather_code is WMO (0 clear, 1-3 partly cloudy/overcast, 45/48 fog, "
+            "51-67 drizzle/rain, 71-77 snow, 80-82 showers, 95-99 thunderstorm)",
+            "current": w.get("current"), "daily": w.get("daily")}))
     if action not in LOCATION_TIMEOUTS:
         return web.json_response({"ok": False, "error": f"unknown action {action}"})
     params = {k: j[k] for k in ("query", "radius", "destination", "mode") if j.get(k) not in (None, "")}
@@ -1152,7 +1174,7 @@ async def internal_location(request: web.Request) -> web.Response:
     log.info("location %s %s: ok=%s %.0f ms", action, params, r.get("ok"), (time.time() - t0) * 1000)
     r.pop("t", None)
     r.pop("reqId", None)
-    return web.json_response(r)
+    return web.json_response(with_spoof_note(r))
 
 
 async def internal_confirm(request: web.Request) -> web.Response:
