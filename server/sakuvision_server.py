@@ -592,6 +592,17 @@ class Hub:
         self.last_mode = "general"
         self.events: deque[dict] = deque(maxlen=400)
         self.dash: set[web.WebSocketResponse] = set()
+        # Phone questions by id (build 21): a resent question is never answered twice, and an answer
+        # cut off by a dropped connection is replayed from where the phone stopped receiving.
+        self.turns: dict[str, dict] = {}
+
+    def remember_turn(self, tid: str) -> None:
+        now = time.time()
+        for k in [k for k, v in self.turns.items() if now - v["at"] > TURN_KEEP_S]:
+            del self.turns[k]
+        while len(self.turns) >= 40:
+            del self.turns[next(iter(self.turns))]
+        self.turns[tid] = {"at": now, "msgs": []}
 
     def event(self, kind: str, text: str, **extra) -> None:
         """Activity log for the PC dashboard (kept in memory, pushed live)."""
@@ -611,6 +622,39 @@ async def _safe_send(ws: web.WebSocketResponse, msg: dict) -> None:
         await ws.send_json(msg)
     except Exception:
         pass
+
+
+TURN_KEEP_S = 15 * 60
+
+
+def turn_sink(tid: str, ws: web.WebSocketResponse):
+    """Sink for a phone question: records the spoken parts of the answer and sends each one to
+    whichever phone connection is current (the one that asked may have dropped meanwhile)."""
+    mirror = make_sink(None)
+
+    async def sink(msg: dict) -> None:
+        rec = hub.turns.get(tid)
+        if rec is not None and msg.get("t") in ("say", "done", "error"):
+            rec["msgs"].append(msg)
+        target = hub.phone_ws() or (ws if not ws.closed else None)
+        if target is not None:
+            await _safe_send(target, msg)
+        await mirror(msg)
+    return sink
+
+
+async def replay_turn(tid: str, have: int, ws: web.WebSocketResponse) -> int:
+    """Send the parts of an answer the phone has not received (say seq > have, then done/error)."""
+    rec = hub.turns.get(tid)
+    if rec is None:
+        return 0
+    n = 0
+    for m in list(rec["msgs"]):
+        if m["t"] == "say" and int(m.get("seq", 0)) <= have:
+            continue
+        await _safe_send(ws, m)
+        n += 1
+    return n
 
 
 hub = Hub()
@@ -736,7 +780,8 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
     if not allowed(request):
         log.warning("rejected %s", request.remote)
         return web.json_response({"error": "unauthorized"}, status=401)
-    ws = web.WebSocketResponse(heartbeat=30, max_msg_size=16 * 1024 * 1024)
+    # heartbeat 10 s (was 30): a dead phone link is noticed in ~15 s instead of ~45 s
+    ws = web.WebSocketResponse(heartbeat=10, max_msg_size=16 * 1024 * 1024)
     await ws.prepare(request)
     hub.clients.add(ws)
     hub.last_seen = time.time()
@@ -771,16 +816,37 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
                     pass
             elif t == "ask":
                 tid = j.get("id") or uuid.uuid4().hex
+                # Receipt first, before any work: the phone keeps the question until it gets this.
+                await _safe_send(ws, {"t": "ack", "id": tid})
+                if tid in hub.turns:
+                    # A resend of a question we already have: never answer it twice; just send
+                    # whatever part of the answer the phone may have missed.
+                    n = await replay_turn(tid, int(j.get("have", -1)), ws)
+                    log.info("ask %s is a resend: not asked again, replayed %d parts", tid, n)
+                    continue
+                hub.remember_turn(tid)
                 # No picture goes to Claude with the question; it calls the look tool if needed.
                 hub.ask_at = time.time()
                 text = (j.get("text") or "").strip()
                 mode = j.get("mode") or "general"
+                age = int(j.get("age") or 0)
+                if age >= 120:
+                    text = (f"(Brandon said this about {round(age / 60)} minutes ago; it reached you late because "
+                            "his connection dropped. Before acting on it, briefly check he still wants it.) " + text)
+                elif age >= 15:
+                    text = f"(Sent {age} seconds late after his connection dropped.) " + text
+                if age:
+                    log.info("ask %s arrived %d s after he said it", tid, age)
                 hub.event("ask", text, mode=mode)
                 try:
-                    await hub.worker.ask(tid, compose(text, mode, ""), None, sink, j.get("voice"))
+                    await hub.worker.ask(tid, compose(text, mode, ""), None, turn_sink(tid, ws), j.get("voice"))
                 except Exception as e:
                     log.exception("ask failed")
                     await sink({"t": "error", "id": tid, "text": "I couldn't reach my brain process. Try again."})
+            elif t == "resume" and j.get("id"):
+                # Reconnected mid-answer: send the sentences the phone has not received yet.
+                n = await replay_turn(j["id"], int(j.get("have", -1)), ws)
+                log.info("resume %s after seq %s: replayed %d parts", j["id"], j.get("have"), n)
             elif t == "cancel":
                 await hub.worker.cancel(j.get("id", ""))
             elif t == "hello":
@@ -789,7 +855,8 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
                 log.info("hello %s", hub.device)
                 hub.event("conn", f"phone app {j.get('app')} build {j.get('build')} said hello")
             elif t == "log":
-                log.info("app[%s]: %s", j.get("phase", "?"), str(j.get("msg", ""))[:300])
+                # long enough for a whole spoken message (build 21 logs every word he says)
+                log.info("app[%s]: %s", j.get("phase", "?"), str(j.get("msg", ""))[:4000])
                 hub.event("app", str(j.get("msg", ""))[:300])
             elif t == "state":
                 hub.glasses = j.get("glasses") or {}

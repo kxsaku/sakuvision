@@ -134,7 +134,9 @@ final class ServerLink: NSObject, ObservableObject {
       "profileExpires": ProvisioningInfo.expirationISO() ?? NSNull(),
     ])
     pingTimer?.invalidate()
-    pingTimer = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in
+    // Every 5 s (was 20): with the 12 s limit below a dead link is found in ~12-17 s, not 65 s
+    // (Dec 10 23:47: a question was sent into a link that had been dead for a minute).
+    pingTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
       Task { @MainActor in self?.pingTick() }
     }
     onConnected?()
@@ -142,12 +144,18 @@ final class ServerLink: NSObject, ObservableObject {
 
   private func pingTick() {
     guard isConnected else { return }
-    if Date().timeIntervalSince(lastPong) > 65 {
+    if Date().timeIntervalSince(lastPong) > 12 {
       // Server went silent: treat the socket as dead.
       failed(generation, reason: "Server stopped answering")
       return
     }
     send(["t": "ping"])
+  }
+
+  /// The app suspects the link is dead (e.g. no receipt for a question): drop it and reconnect now.
+  func forceReconnect(reason: String) {
+    statusText = reason
+    reconnectNow()   // connect() tears the old socket down first
   }
 
   private func failed(_ gen: Int, reason: String) {

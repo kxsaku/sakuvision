@@ -199,6 +199,12 @@ struct ContentView: View {
                   .foregroundStyle(line.fromUser ? Color.white.opacity(0.75) : Color.white)
                   .textSelection(.enabled)
               }
+              if let status = line.status {
+                // build 21: a message not yet delivered to the server
+                Text(status)
+                  .font(.caption)
+                  .foregroundStyle(status == "Not sent" ? Color.red.opacity(0.8) : Color.orange.opacity(0.9))
+              }
               if !line.images.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                   HStack(spacing: 10) {

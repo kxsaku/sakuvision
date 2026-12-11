@@ -56,7 +56,7 @@ struct SettingsView: View {
             Text("Glasses").tag("glasses")
             Text("iPhone back camera").tag("phone")
           }
-          Toggle("Talking over an answer stops it", isOn: $draft.voiceBargeIn)
+          Toggle("\"Hey Claude\" over an answer stops it", isOn: $draft.voiceBargeIn)
           Toggle("Hi-fi voice in the glasses", isOn: Binding(
             get: { draft.usesHiFiVoice }, set: { draft.hiFiVoice = $0 }))
         } header: {

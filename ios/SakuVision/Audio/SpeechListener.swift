@@ -35,6 +35,24 @@ final class SpeechListener: ObservableObject {
   var silenceSeconds: Double = 0.6
   /// Diagnostics.
   var onLog: ((String) -> Void)?
+  /// Log his words as they come (build 21). The app turns this on only while he is talking to
+  /// Claude (after a tap or the wake word, or during an answer), never for idle chatter that the
+  /// wake-word mic happens to hear.
+  var logWords = false
+  /// Is this text addressed to Claude (starts with the wake word)? Used to decide whether a
+  /// finished utterance heard while idle may be logged in full.
+  var isAddressed: ((String) -> Bool)?
+
+  /// Words kept from before the recognizer restarted (build 21). After a pause of ~1.5-2 s the
+  /// iPhone recognizer starts a new transcription that leaves out everything said before the
+  /// pause (seen in the Dec 10 log; known iOS 17+ behaviour), so the app keeps them itself.
+  private var committed = ""
+  /// The recognizer's own current text and where its first word sits in the audio.
+  private var segmentText = ""
+  private var segmentStart: TimeInterval = 0
+  /// What the word log has already written for this utterance.
+  private var loggedText = ""
+  private var wordLogWork: DispatchWorkItem?
 
   private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
   /// Replaced with a fresh one after every route change (build 18): reusing the old engine
@@ -214,13 +232,18 @@ final class SpeechListener: ObservableObject {
     heardSomething = false
     extendedPause = false
     partial = ""
+    committed = ""
+    segmentText = ""
+    segmentStart = 0
+    loggedText = ""
     turnAudio.reset()
     task = recognizer.recognitionTask(with: req) { [weak self] result, error in
       let text = result?.bestTranscription.formattedString
+      let start = result?.bestTranscription.segments.first?.timestamp ?? 0
       let isFinal = result?.isFinal ?? false
       let failed = error != nil
       Task { @MainActor in
-        self?.handle(gen: gen, text: text, isFinal: isFinal, failed: failed)
+        self?.handle(gen: gen, text: text, start: start, isFinal: isFinal, failed: failed)
       }
     }
     isRunning = true
@@ -247,29 +270,99 @@ final class SpeechListener: ObservableObject {
     DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
   }
 
-  private func handle(gen: Int, text: String?, isFinal: Bool, failed: Bool) {
+  private func handle(gen: Int, text: String?, start: TimeInterval, isFinal: Bool, failed: Bool) {
     guard gen == taskGeneration else { return }
-    if let text, !text.isEmpty, text != partial {
-      if !heardSomething {
-        heardSomething = true
-        onSpeechStarted?(text)
+    if let text, !text.isEmpty, text != segmentText {
+      // Only while he is talking to Claude: idle wake-word listening relies on the recognizer
+      // starting fresh, so "Hey Claude" after unrelated talk still begins the text.
+      if logWords, SpeechListener.isRestart(old: segmentText, new: text, oldStart: segmentStart, newStart: start) {
+        committed = SpeechListener.join(committed, segmentText)
+        onLog?("recognizer restarted after a pause; kept the earlier words: \"\(segmentText)\" "
+               + "(new text starts: \"\(text.prefix(60))\")")
       }
-      partial = text
-      onPartial?(text)
-      extendedPause = false   // new words: a later unfinished pause may wait again
-      armSilenceTimer()
+      segmentText = text
+      segmentStart = start
+      let full = SpeechListener.join(committed, text)
+      if full != partial {
+        if !heardSomething {
+          heardSomething = true
+          onSpeechStarted?(full)
+        }
+        partial = full
+        onPartial?(full)
+        scheduleWordLog()
+        extendedPause = false   // new words: a later unfinished pause may wait again
+        armSilenceTimer()
+      }
     }
     if isFinal {
-      finishUtterance()
+      finishUtterance(reason: "recognizer finished")
     } else if failed {
       // Recognizer error (often "no speech" timeout): deliver anything heard, then restart.
       if heardSomething {
-        finishUtterance()
+        finishUtterance(reason: "recognizer stopped")
       } else {
         end()
         scheduleRestart(after: 0.2)
       }
     }
+  }
+
+  /// Did the recognizer start a new transcription (dropping the earlier words) rather than
+  /// correct its current one? Audio timestamps decide when the recognizer gives them; otherwise
+  /// the text does: a restart shares no opening word and is mostly new words.
+  static func isRestart(old: String, new: String, oldStart: TimeInterval, newStart: TimeInterval) -> Bool {
+    let o = words(old), n = words(new)
+    guard !o.isEmpty, !n.isEmpty else { return false }
+    if oldStart > 0, newStart > 0 {
+      return newStart > oldStart + 0.5
+    }
+    if n.first == o.first { return false }
+    // A restart's text is new speech; a correction keeps most of the old words.
+    let oldSet = Set(o)
+    let shared = n.filter { oldSet.contains($0) }.count
+    if Double(shared) >= Double(n.count) * 0.5 { return false }
+    // A correction usually keeps the length; a restart after several words is shorter.
+    return n.count < o.count || o.count >= 2
+  }
+
+  static func words(_ s: String) -> [String] {
+    s.lowercased().components(separatedBy: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "'\u{2019}")).inverted)
+      .filter { !$0.isEmpty }
+  }
+
+  static func join(_ a: String, _ b: String) -> String {
+    let a = a.trimmingCharacters(in: .whitespaces), b = b.trimmingCharacters(in: .whitespaces)
+    if a.isEmpty { return b }
+    if b.isEmpty { return a }
+    return a + " " + b
+  }
+
+  /// Word log (build 21): at most every 0.5 s, only the words added since the last line
+  /// ("+") or the whole text when the recognizer changed earlier words ("~").
+  private func scheduleWordLog() {
+    guard logWords, wordLogWork == nil else { return }
+    let work = DispatchWorkItem { [weak self] in
+      Task { @MainActor in
+        guard let self else { return }
+        self.wordLogWork = nil
+        self.flushWordLog()
+      }
+    }
+    wordLogWork = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+  }
+
+  private func flushWordLog() {
+    wordLogWork?.cancel()
+    wordLogWork = nil
+    guard logWords, !partial.isEmpty, partial != loggedText else { return }
+    if !loggedText.isEmpty, partial.hasPrefix(loggedText) {
+      onLog?("words + \"\(partial.dropFirst(loggedText.count).trimmingCharacters(in: .whitespaces))\"")
+    } else {
+      onLog?("words ~ \"\(partial)\"")
+    }
+    loggedText = partial
   }
 
   private func armSilenceTimer() {
@@ -301,7 +394,7 @@ final class SpeechListener: ObservableObject {
     // Background noise (TV, car) can look like "still making sound": words decide in the end.
     if quiet >= cap || sinceWord >= cap + 1.0 {
       onLog?(String(format: "end: %.1f s without words (limit)", sinceWord))
-      finishUtterance()
+      finishUtterance(reason: String(format: "%.1f s without words", sinceWord))
       return
     }
     if sinceVoice < 0.25 {            // still making sound (words not transcribed yet)
@@ -315,7 +408,7 @@ final class SpeechListener: ObservableObject {
     guard TurnDetector.shared.isReady else {
       // Old behaviour: silenceSeconds, plus 1.4 s once after unfinished words.
       if quiet >= silenceSeconds && !(unfinished && quiet < silenceSeconds + 1.4) {
-        finishUtterance()
+        finishUtterance(reason: "pause (no turn model)")
       } else {
         scheduleCheck(after: 0.3)
       }
@@ -328,13 +421,21 @@ final class SpeechListener: ObservableObject {
       Task { @MainActor in
         guard let self, gen == self.taskGeneration, self.isRunning, self.lastWordAt == wordMark else { return }
         guard let p else {
-          if quiet >= self.silenceSeconds && !unfinished { self.finishUtterance() } else { self.scheduleCheck(after: 0.3) }
+          if quiet >= self.silenceSeconds && !unfinished {
+            self.finishUtterance(reason: "pause (turn model failed)")
+          } else {
+            self.scheduleCheck(after: 0.3)
+          }
           return
         }
         let done = !unfinished && (p >= 0.85 || (p >= 0.5 && quiet >= self.silenceSeconds))
         self.onLog?(String(format: "turn p=%.2f after %.1f s%@ -> %@", p, quiet,
                            unfinished ? " (unfinished words)" : "", done ? "done" : "waiting"))
-        if done { self.finishUtterance() } else { self.scheduleCheck(after: 0.35) }
+        if done {
+          self.finishUtterance(reason: String(format: "turn model %.2f", p))
+        } else {
+          self.scheduleCheck(after: 0.35)
+        }
       }
     }
   }
@@ -359,9 +460,17 @@ final class SpeechListener: ObservableObject {
     return dangling.contains(last)
   }
 
-  private func finishUtterance() {
+  private func finishUtterance(reason: String) {
     let text = partial.trimmingCharacters(in: .whitespacesAndNewlines)
-    if !text.isEmpty { onLog?("heard: \"\(text.prefix(80))\"") }
+    if !text.isEmpty {
+      // Whole text (build 21; was the first 80 characters), but only when it was meant for Claude.
+      if logWords || isAddressed?(text) == true {
+        flushWordLog()
+        onLog?("heard (\(reason)): \"\(text)\"")
+      } else {
+        onLog?("heard (\(reason)): \(SpeechListener.words(text).count) words, not for Claude (not logged)")
+      }
+    }
     end()
     if !text.isEmpty { onUtterance?(text) }
     scheduleRestart(after: 0.05)
@@ -381,6 +490,12 @@ final class SpeechListener: ObservableObject {
     isRunning = false
     heardSomething = false
     partial = ""
+    committed = ""
+    segmentText = ""
+    segmentStart = 0
+    loggedText = ""
+    wordLogWork?.cancel()
+    wordLogWork = nil
   }
 
   private func scheduleRestart(after seconds: Double) {

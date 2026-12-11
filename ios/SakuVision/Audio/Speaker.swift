@@ -16,6 +16,11 @@ final class Speaker: NSObject, ObservableObject {
   /// Text of the answer currently being spoken (for echo detection).
   private(set) var spokenText = ""
   private(set) var speakingSince = Date.distantPast
+  /// The sentence now playing says "Claude" (or one did within the last 0.4 s: Bluetooth delay).
+  /// While true, a heard "Hey Claude" may be our own voice, so it does not interrupt (build 21).
+  private var playingMentionsClaude = false
+  private var mentionedClaudeUntil = Date.distantPast
+  var mentionsClaudeNow: Bool { playingMentionsClaude || Date() < mentionedClaudeUntil }
 
   private struct Item {
     let text: String
@@ -134,6 +139,7 @@ final class Speaker: NSObject, ObservableObject {
 
   private func halt() {
     if busy { lastOutputEnd = Date() }
+    playingMentionsClaude = false
     prerolling = false
     utterance = nil
     synth.stopSpeaking(at: .immediate)
@@ -198,6 +204,8 @@ final class Speaker: NSObject, ObservableObject {
     if !isSpeaking { speakingSince = Date() }
     isSpeaking = true
     spokenText += " " + item.text
+    if playingMentionsClaude { mentionedClaudeUntil = Date().addingTimeInterval(0.4) }
+    playingMentionsClaude = item.text.range(of: "claude", options: .caseInsensitive) != nil
     let route = AVAudioSession.sharedInstance().currentRoute.outputs.map { "\($0.portType.rawValue):\($0.portName)" }
       .joined(separator: ",")
     if let audio = item.audio {
@@ -247,6 +255,8 @@ final class Speaker: NSObject, ObservableObject {
 
   fileprivate func itemEnded() {
     lastOutputEnd = Date()
+    if playingMentionsClaude { mentionedClaudeUntil = Date().addingTimeInterval(0.4) }
+    playingMentionsClaude = false
     prerolling = false
     busy = false
     utterance = nil

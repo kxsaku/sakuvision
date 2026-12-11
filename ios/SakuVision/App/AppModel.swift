@@ -46,6 +46,8 @@ final class AppModel: ObservableObject {
     var text: String
     /// Pictures Claude looked at for this question (shown under it; tap to view).
     var images: [SeenImage] = []
+    /// Delivery note under one of his messages ("Waiting to send", "Not sent"); nil once delivered.
+    var status: String? = nil
   }
 
   struct SeenImage: Identifiable, Equatable {
@@ -87,6 +89,26 @@ final class AppModel: ObservableObject {
   private var wakeChimed = false
   private var wakeChimeTask: Task<Void, Never>?
   private var currentAskID: String?
+  /// The question waiting for the server's receipt (build 21). Kept until "ack" arrives and
+  /// resent after every reconnect, with the same id, so the server never answers it twice.
+  private struct Outgoing {
+    let id: String
+    var text: String
+    var lineIDs: [UUID]
+    let createdAt: Date
+    var useFrame: Bool
+    var toldOffline = false
+  }
+  private var outgoing: Outgoing?
+  /// Sentences of the current answer already received (a replay after a reconnect may repeat some).
+  private var receivedSeqs: Set<Int> = []
+  private var answerComplete = false
+  /// Log lines made while the link was down; sent once it is back (the Dec 10 outage lost them).
+  private var pendingLogs: [String] = []
+  /// He interrupted with "Hey Claude": his question is what follows the phrase, and the glasses
+  /// stay on the iPhone mic until he finishes it (switching back would cut him off).
+  private var wakeBarge = false
+  private var wakeBargeTask: Task<Void, Never>?
   private var askSentAt = Date()
   private var watchdog: DispatchWorkItem?
   private var stateTimer: Timer?
@@ -279,8 +301,22 @@ final class AppModel: ObservableObject {
   /// Diagnostics: mirrored to the server log (journalctl --user -u sakuvision).
   func trace(_ msg: String) {
     NSLog("[SakuVision] \(msg)")
-    guard server.isConnected else { return }
+    guard server.isConnected else {
+      let f = DateFormatter()
+      f.dateFormat = "HH:mm:ss"
+      f.timeZone = TimeZone(identifier: "UTC")
+      pendingLogs.append("[offline \(f.string(from: Date())) UTC] \(msg)")
+      if pendingLogs.count > 400 { pendingLogs.removeFirst(pendingLogs.count - 400) }
+      return
+    }
     server.send(["t": "log", "msg": msg, "phase": phase.rawValue])
+  }
+
+  private func flushPendingLogs() {
+    guard server.isConnected, !pendingLogs.isEmpty else { return }
+    let lines = pendingLogs
+    pendingLogs.removeAll()
+    for l in lines { server.send(["t": "log", "msg": l, "phase": phase.rawValue]) }
   }
 
   private func wire() {
@@ -303,13 +339,17 @@ final class AppModel: ObservableObject {
     listener.onPartial = { [weak self] text in self?.partialHeard(text) }
     listener.onUtterance = { [weak self] text in self?.utterance(text) }
 
-    speaker.onFinished = { [weak self] _ in self?.answerSpoken() }
+    speaker.onFinished = { [weak self] id in self?.answerSpoken(id) }
 
     server.onMessage = { [weak self] msg in self?.serverMessage(msg) }
     server.onConnected = { [weak self] in
-      self?.sendState()
-      self?.selectEngineIfNeeded(force: true)
+      guard let self else { return }
+      self.flushPendingLogs()
+      self.sendState()
+      self.selectEngineIfNeeded(force: true)
+      self.deliverAfterReconnect()
     }
+    listener.isAddressed = { AppModel.stripWakeWord($0) != nil }
     AudioSessionController.shared.onRouteOrInterruptionChange = { [weak self] in
       guard let self else { return }
       self.listener.routeChanged()
@@ -339,8 +379,13 @@ final class AppModel: ObservableObject {
 
   private func set(_ p: Phase) {
     phase = p
-    // Hi-fi only while Claude talks; any other phase needs the glasses mic back.
-    if p != .speaking { AudioSessionController.shared.enterListenMode() }
+    if p != .listening { wakeBarge = false }
+    // Hi-fi only while Claude talks; any other phase needs the glasses mic back. Exception: he
+    // just interrupted with "Hey Claude" and is still saying his question; switching now would
+    // restart the mic and drop his words. The switch happens when the question is done.
+    if p != .speaking && !(p == .listening && wakeBarge) { AudioSessionController.shared.enterListenMode() }
+    // Word log only while he talks to Claude (see SpeechListener.logWords).
+    listener.logWords = p != .idle
     refreshListening()
     sendState()
   }
@@ -435,24 +480,61 @@ final class AppModel: ObservableObject {
     }
   }
 
-  /// Talking over an answer stops it. Two words are required so a cough or a bit of
-  /// echo from the speaker doesn't cut the answer off.
+  /// While Claude speaks, only "Hey Claude" (or a tap) stops it (build 21, Brandon's choice).
+  /// The phone mic hears Claude's own voice from the glasses, and the recognizer mishears it
+  /// ("your" -> "you're", "recognition starts" -> "Cognition start" cut two answers on Dec 10),
+  /// so plain talking no longer interrupts. Guards: whole words, still there 0.35 s later, and
+  /// not while Claude's own sentence says "Claude".
   private func bargeInIfNeeded(_ text: String) {
-    guard phase == .speaking, settings.voiceBargeIn, text.split(separator: " ").count >= 2 else { return }
-    // Echo guard: the mic can pick up our own voice from the glasses speakers.
-    // Ignore the first second of an answer, and anything that mostly repeats what we are saying.
-    if Date().timeIntervalSince(speaker.speakingSince) < 1.2 {
-      trace("barge-in ignored (too early): \"\(text.prefix(60))\"")
+    guard phase == .speaking, settings.voiceBargeIn, wakeBargeTask == nil,
+      AppModel.textAfterInterruptPhrase(text) != nil
+    else { return }
+    if speaker.mentionsClaudeNow {
+      trace("\"Hey Claude\" heard while my own sentence says Claude: ignored (tap to stop)")
       return
     }
-    if AppModel.looksLikeEcho(heard: text, spoken: speaker.spokenText) {
-      trace("barge-in ignored (echo): \"\(text.prefix(60))\"")
-      return
+    wakeBargeTask = Task { @MainActor [weak self] in
+      try? await Task.sleep(nanoseconds: 350_000_000)
+      guard let self else { return }
+      self.wakeBargeTask = nil
+      guard self.phase == .speaking, AppModel.textAfterInterruptPhrase(self.listener.partial) != nil else {
+        self.trace("\"Hey Claude\" guess did not hold: not interrupting")
+        return
+      }
+      guard !self.speaker.mentionsClaudeNow else {
+        self.trace("\"Hey Claude\" heard while my own sentence says Claude: ignored (tap to stop)")
+        return
+      }
+      self.trace("barge-in by \"Hey Claude\"")
+      self.interrupt()
+      self.earcon()
+      self.wakeBarge = true
+      self.armedUntil = Date().addingTimeInterval(10)
+      self.set(.listening)
     }
-    trace("barge-in: \"\(text.prefix(60))\"")
-    interrupt()
-    armedUntil = Date().addingTimeInterval(10)
-    set(.listening)
+  }
+
+  static let interruptPhrases = ["hey claude", "hey, claude", "okay claude", "okay, claude", "ok claude", "ok, claude"]
+
+  /// The words after the LAST "Hey Claude" anywhere in the text (whole words), or nil if the
+  /// phrase is not there. Echo of Claude's answer often comes before it in the same text.
+  static func textAfterInterruptPhrase(_ text: String) -> String? {
+    var best: Range<String.Index>?
+    for p in interruptPhrases {
+      var searchEnd = text.endIndex
+      while let r = text.range(of: p, options: [.caseInsensitive, .backwards], range: text.startIndex..<searchEnd) {
+        let beforeOK = r.lowerBound == text.startIndex || !text[text.index(before: r.lowerBound)].isLetter
+        let afterOK = r.upperBound == text.endIndex
+          || !(text[r.upperBound].isLetter || text[r.upperBound] == "'" || text[r.upperBound] == "\u{2019}")
+        if beforeOK && afterOK {
+          if best == nil || r.lowerBound > best!.lowerBound { best = r }
+          break
+        }
+        searchEnd = r.lowerBound
+      }
+    }
+    guard let best else { return nil }
+    return String(text[best.upperBound...]).trimmingCharacters(in: CharacterSet(charactersIn: " ,.!?").union(.whitespaces))
   }
 
   private func partialHeard(_ text: String) {
@@ -461,6 +543,7 @@ final class AppModel: ObservableObject {
     // server, which sends takePhoto / grabFrame (see serverMessage).
     // Wake-word mode: start the camera as soon as the wake word is heard.
     if settings.alwaysListening, phase == .idle, AppModel.stripWakeWord(text) != nil {
+      listener.logWords = true   // he is talking to Claude from here on
       // Ping once the wake word is really there: the recognizer's first guesses are biased to
       // "Hey Claude" (contextual strings), so a guess must hold for a moment before the ping
       // (build 17 pinged on nearly anything starting with "hey").
@@ -485,9 +568,24 @@ final class AppModel: ObservableObject {
     let chimed = wakeChimed
     wakeChimed = false
     var text = raw
+    if wakeBarge {
+      // Interrupted with "Hey Claude": the question is what he said after it.
+      wakeBarge = false
+      let after = AppModel.textAfterInterruptPhrase(raw) ?? raw
+      trace("question after \"Hey Claude\": \"\(after)\"")
+      if after.isEmpty {
+        arm(for: 10)   // just "Hey Claude": listen for the question (glasses mic again)
+        return
+      }
+      ask(after)
+      return
+    }
     let armed = Date() < armedUntil || phase == .listening
     if !armed {
-      guard settings.alwaysListening, let stripped = AppModel.stripWakeWord(raw) else { return }
+      guard settings.alwaysListening, let stripped = AppModel.stripWakeWord(raw) else {
+        if phase == .idle { listener.logWords = false }
+        return
+      }
       text = stripped
       if text.isEmpty {
         // Just "hey claude": arm and wait for the question.
@@ -500,17 +598,6 @@ final class AppModel: ObservableObject {
       text = stripped
     }
     ask(text)
-  }
-
-  static func looksLikeEcho(heard: String, spoken: String) -> Bool {
-    func words(_ s: String) -> [String] {
-      s.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
-    }
-    let h = words(heard)
-    guard !h.isEmpty else { return false }
-    let said = Set(words(spoken))
-    let overlap = h.filter { said.contains($0) }.count
-    return Double(overlap) / Double(h.count) >= 0.5
   }
 
   /// Does this question ask about what he is looking at / pointing at (full photo), rather
@@ -553,18 +640,30 @@ final class AppModel: ObservableObject {
   // MARK: - Ask / answer
 
   func ask(_ text: String, forcePhoto: Bool = false) {
-    guard server.isConnected else {
-      speaker.sayLocal("I can't reach the server.")
-      set(.idle)
+    let line = Line(fromUser: true, text: text)
+    transcript.append(line)
+    trimTranscript()
+    // Not delivered yet (offline): join it to the waiting question, sent as one under a new id.
+    if let waiting = outgoing {
+      server.send(["t": "cancel", "id": waiting.id])
+      let merged = Outgoing(id: UUID().uuidString, text: waiting.text + " " + text,
+                            lineIDs: waiting.lineIDs + [line.id], createdAt: waiting.createdAt,
+                            useFrame: waiting.useFrame, toldOffline: waiting.toldOffline)
+      outgoing = merged
+      currentAskID = merged.id
+      trace("ask joined to the undelivered one (\(merged.lineIDs.count) messages): \"\(text)\"")
+      setStatus(merged.lineIDs, "Waiting to send")
+      sendOutgoing()
       return
     }
     if let old = currentAskID { server.send(["t": "cancel", "id": old]) }
     let id = UUID().uuidString
     currentAskID = id
     askSentAt = Date()
-    transcript.append(Line(fromUser: true, text: text))
-    trimTranscript()
+    receivedSeqs = []
+    answerComplete = false
     let useFrame = settings.useCamera
+    outgoing = Outgoing(id: id, text: text, lineIDs: [line.id], createdAt: Date(), useFrame: useFrame)
     trace("ask frameInFlight=\(frameInFlight) photoInFlight=\(photoInFlight) useFrame=\(useFrame): \"\(text.prefix(80))\"")
     if useFrame, !photoInFlight, !photoUnused, forcePhoto {
       takePhoto("quick question")
@@ -591,18 +690,63 @@ final class AppModel: ObservableObject {
           self.trace("ask has no picture")
         }
       }
-      self.server.send(["t": "ask", "id": id, "text": text, "useFrame": useFrame, "voice": self.voicePayload,
-                        "mode": self.settings.mode])
+      self.sendOutgoing()
     }
     frameSentForWake = false
     armedUntil = .distantPast
     set(.thinking)
-    startWatchdog(seconds: 20)
+    // The 20 s "no answer" timer starts when the server confirms it has the question.
+  }
+
+  // MARK: - Delivery (build 21)
+
+  /// Send the waiting question (again). Without a receipt within 3 s the link is taken as dead:
+  /// reconnect at once; the question goes out again as soon as the link is back.
+  private func sendOutgoing() {
+    guard let o = outgoing else { return }
+    let age = Int(Date().timeIntervalSince(o.createdAt))
+    if server.isConnected {
+      server.send(["t": "ask", "id": o.id, "text": o.text, "useFrame": o.useFrame && age < 10,
+                   "voice": voicePayload, "mode": settings.mode, "age": age, "have": receivedSeqs.max() ?? -1])
+    }
+    let id = o.id
+    Task { @MainActor [weak self] in
+      try? await Task.sleep(nanoseconds: 3_000_000_000)
+      guard let self, let o = self.outgoing, o.id == id else { return }
+      self.trace("no receipt for the question after 3 s: reconnecting (it stays queued)")
+      self.setStatus(o.lineIDs, "Waiting to send")
+      if !o.toldOffline {
+        self.outgoing?.toldOffline = true
+        self.speaker.sayLocal("I lost the connection. I'll send it when it's back.")
+      }
+      self.server.forceReconnect(reason: "No receipt from the server")
+    }
+  }
+
+  private func deliverAfterReconnect() {
+    if let o = outgoing {
+      trace("connection back: sending the waiting question (\(Int(Date().timeIntervalSince(o.createdAt))) s old)")
+      sendOutgoing()
+    } else if let id = currentAskID, !answerComplete, phase == .thinking || phase == .speaking {
+      let have = receivedSeqs.max() ?? -1
+      trace("connection back mid-answer: asking for the rest after sentence \(have)")
+      server.send(["t": "resume", "id": id, "have": have])
+    }
+  }
+
+  private func setStatus(_ ids: [UUID], _ status: String?) {
+    for i in transcript.indices where ids.contains(transcript[i].id) { transcript[i].status = status }
   }
 
   func interrupt() {
     trace("interrupt")
     if let id = currentAskID { server.send(["t": "cancel", "id": id]) }
+    if let o = outgoing {
+      // He stopped it before it was delivered: it will not be sent.
+      setStatus(o.lineIDs, "Not sent")
+      trace("undelivered question dropped (he interrupted)")
+      outgoing = nil
+    }
     currentAskID = nil
     watchdog?.cancel()
     speaker.stop()
@@ -614,6 +758,11 @@ final class AppModel: ObservableObject {
     let work = DispatchWorkItem { [weak self] in
       Task { @MainActor in
         guard let self, self.currentAskID == id, self.phase == .thinking else { return }
+        if !self.server.isConnected || self.outgoing != nil {
+          // Link down: the answer is replayed after the reconnect; keep waiting.
+          self.startWatchdog(seconds: 20)
+          return
+        }
         self.currentAskID = nil
         self.speaker.sayLocal("No answer from the server.")
         self.set(.idle)
@@ -669,6 +818,8 @@ final class AppModel: ObservableObject {
       guard let id, let text = m["text"] as? String else { return }
       interrupt()
       currentAskID = id
+      receivedSeqs = []
+      answerComplete = false
       transcript.append(Line(fromUser: false, text: "From your PC: " + text))
       trimTranscript()
       trace("announce from PC: \"\(text.prefix(60))\"")
@@ -681,18 +832,28 @@ final class AppModel: ObservableObject {
       if phase == .speaking || phase == .thinking { interrupt() }
       currentAskID = id
       askSentAt = Date()
+      receivedSeqs = []
+      answerComplete = false
       transcript.append(Line(fromUser: true, text: "(PC) " + text))
       trimTranscript()
       trace("question from PC: \"\(text.prefix(60))\"")
       armedUntil = .distantPast
       set(.thinking)
       startWatchdog(seconds: 20)
+    case "ack":
+      guard let id, let o = outgoing, o.id == id else { return }
+      outgoing = nil
+      setStatus(o.lineIDs, nil)
+      trace(String(format: "question delivered (receipt after %.1f s)", Date().timeIntervalSince(o.createdAt)))
+      if phase == .thinking { startWatchdog(seconds: 20) }
     case "say":
       guard let id, id == currentAskID, let text = m["text"] as? String else {
         trace("say dropped (id mismatch: got \(id ?? "nil"), current \(currentAskID ?? "nil"))")
         return
       }
       let seq = (m["seq"] as? Int) ?? (m["seq"] as? NSNumber)?.intValue ?? 0
+      guard !receivedSeqs.contains(seq) else { return }   // replayed after a reconnect
+      receivedSeqs.insert(seq)
       watchdog?.cancel()
       if seq == 0 {
         lastLatency = String(format: "%.1f s to first word", Date().timeIntervalSince(askSentAt))
@@ -710,6 +871,7 @@ final class AppModel: ObservableObject {
     case "done":
       trace("done \(id ?? "nil") phase=\(phase.rawValue)")
       guard let id, id == currentAskID else { return }
+      answerComplete = true
       watchdog?.cancel()
       speaker.markDone(id: id)
       if phase == .thinking {
@@ -757,7 +919,12 @@ final class AppModel: ObservableObject {
     }
   }
 
-  private func answerSpoken() {
+  private func answerSpoken(_ id: String) {
+    // A local notice ("I lost the connection...") while a question waits is not the answer.
+    if id.hasPrefix("local-"), outgoing != nil || (currentAskID != nil && phase == .thinking) {
+      if phase != .speaking { AudioSessionController.shared.enterListenMode() }
+      return
+    }
     currentAskID = nil
     followUp()
   }
