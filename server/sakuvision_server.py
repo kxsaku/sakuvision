@@ -657,6 +657,7 @@ AUTOHEAL_URL = "http://127.0.0.1:5555/api/autoheal/status"
 AUTOHEAL_KEY_FILE = Path.home() / ".saku-dashboard" / "internal_api.key"
 _don = {"last_on": None, "was_on": None, "connected_at": time.time(), "greeting": False}
 DON_FILE = Path.home() / ".sakuvision" / "last-worn.json"   # survives server restarts
+GREET_NEXT_FILE = Path.home() / ".sakuvision" / "greet-next"  # if present: greet the next time they go on, however short the break (one-shot)
 try:
     _don["last_on"] = float(json.loads(DON_FILE.read_text())["last_on"])
 except Exception:
@@ -680,7 +681,12 @@ def donned_changed(donned) -> None:
     _don["was_on"] = on
     if on != was:
         log.info("glasses %s (was %s)", "on" if on else "off/unknown", {True: "on", False: "off", None: "unknown"}[was])
-    if on and was is not True:
+    if on and was is not True and GREET_NEXT_FILE.exists():
+        GREET_NEXT_FILE.unlink(missing_ok=True)
+        off_for = now - (_don["last_on"] or now)
+        log.info("glasses on: greeting forced by %s (one-shot)", GREET_NEXT_FILE.name)
+        asyncio.create_task(greet_when_settled(off_for))
+    elif on and was is not True:
         if _don["last_on"] is None:
             log.info("glasses on: no greeting (first time seen since the server started)")
         else:
@@ -772,7 +778,8 @@ async def greet(off_for: float) -> None:
         part = "morning" if 4 <= hour < 12 else "afternoon" if hour < 17 else "evening"
         text = (
             "(Automatic, NOT said by Brandon: he just put his glasses on after about "
-            f"{off_for / 3600:.1f} hours off. It is {part} for him. Greet him very briefly, then stop: "
+            + (f"{off_for / 3600:.1f} hours" if off_for >= 3600 else f"{max(1, round(off_for / 60))} minutes") + " off."
+            f" It is {part} for him. Greet him very briefly, then stop: "
             f"'Good {part}, sir.' plus at most two short sentences, about ten seconds in all. If nothing below "
             "is broken, say only that, plainly, e.g. 'Nothing's broken.' Never corny ('all systems green'). If "
             "something is broken: what it is, and only say it is being fixed if the data shows a repair in "
