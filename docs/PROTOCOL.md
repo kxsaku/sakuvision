@@ -87,3 +87,32 @@ app log, connections; last 400 in memory) and accepts `{"t":"speak"|"ask","text"
   playAndRecord/default/A2DP (hi-fi, iPhone mic for barge-in, others ducked). Switch before the first sentence
   (waits <=2 s for A2DP), back on any non-speaking phase. If the mic cannot restart while locked within 8 s of a
   switch, switching is disabled in the background for that run. Setting "Hi-fi voice in the glasses" (default on).
+
+## Delivery and resume (build 21)
+
+- Phone -> server `ask` now also carries `age` (seconds since he said it) and `have` (highest answer
+  `seq` the phone already has, -1 if none). The server answers `{"t":"ack","id"}` at once, before any work.
+  The phone keeps the question queued (bubble "Waiting to send") until that receipt arrives; without one in
+  3 s it reconnects and resends with the SAME id. Several undelivered questions are joined into one new id
+  (the old id is cancelled).
+- The server remembers question ids for 15 min (max 40): an `ask` with a known id is never sent to Claude
+  again; the server only replays the parts the phone is missing.
+- `{"t":"resume","id","have"}` after a reconnect mid-answer: the server replays recorded `say` messages
+  with `seq > have`, then `done`/`error`. The phone ignores `say` seqs it already has.
+- `age >= 15` s: Claude gets "(Sent N seconds late...)"; `age >= 120` s: "(Brandon said this about N
+  minutes ago... check he still wants it)".
+- Dead link: phone pings every 5 s and drops the link after 12 s with no message; server heartbeat 10 s.
+- Log lines made while offline are queued on the phone (max 400) and sent after reconnecting,
+  prefixed "[offline HH:MM:SS UTC]".
+
+## Speech handling (build 21)
+
+- The iPhone recognizer restarts after a ~1.5-2 s pause and drops the earlier words. While he talks to
+  Claude, SpeechListener keeps them (`committed`) and logs "recognizer restarted after a pause; kept ...".
+- Word log (only while he talks to Claude, never idle wake-word chatter): `words + "..."` (new words),
+  `words ~ "..."` (recognizer changed earlier words), `heard (<reason>): "<full text>"`.
+- While Claude speaks, only "Hey Claude"/"OK Claude" (whole words, still there after 0.35 s, not while the
+  sentence playing says "Claude") or a tap interrupts. The question is the text after the last such phrase;
+  the iPhone mic stays on until he finishes it.
+- CI: a commit message with `[hold]` publishes the "pending" pre-release (not installed by atvloadly).
+  To install: promote it to the "latest" release, then trigger atvloadly.
