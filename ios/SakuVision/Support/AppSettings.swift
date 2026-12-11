@@ -15,6 +15,12 @@ struct AppSettings: Codable, Equatable {
   /// Hi-fi Bluetooth (A2DP) while Claude talks; nil (older settings) = on.
   var hiFiVoice: Bool? = nil
   var usesHiFiVoice: Bool { hiFiVoice ?? true }
+  /// Thinking sound (build 22): "pulse", "glass", "hum" or "off"; nil = pulse.
+  var thinkingSound: String? = nil
+  var thinkingSoundName: String { thinkingSound ?? "pulse" }
+  /// Its loudest volume, 0...1; nil = 0.35.
+  var thinkingVolume: Double? = nil
+  var thinkingSoundVolume: Double { thinkingVolume ?? 0.35 }
   /// Listen for the wake word all the time.
   var alwaysListening: Bool { wakeWordMode || keepsRunning }
   /// AVSpeechSynthesisVoice identifier; empty = best available en-US voice.

@@ -17,7 +17,8 @@
     ],
     "allow": [
       "mcp__sakuvision__look",
-      "mcp__sakuvision__switch_model"
+      "mcp__sakuvision__switch_model",
+      "mcp__sakuvision__location"
     ]
   },
   "hooks": {

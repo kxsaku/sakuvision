@@ -386,7 +386,7 @@ final class GlassesManager: ObservableObject {
         Task { @MainActor in self?.photoArrived(data) }
       }.store(in: streamBag)
       stream.errorPublisher.listen { [weak self] error in
-        Task { @MainActor in self?.lastError = "Camera: \(error.localizedDescription)" }
+        Task { @MainActor in self?.cameraErrored(error.localizedDescription) }
       }.store(in: streamBag)
       streamState = .starting
       stream.start()
@@ -495,8 +495,31 @@ final class GlassesManager: ObservableObject {
     DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
   }
 
+  /// Build 22 (Brandon, Dec 11): "Camera: Critical error, the stream should end" stayed on screen
+  /// for 20 min after the phone locked, while the camera worked fine again. Errors from a stop the
+  /// app expected (it stopped the camera, or the phone locked / app left the screen) are only
+  /// logged; a real error is shown in plain words and cleared once the stream works again.
+  private var lastExpectedStopAt = Date.distantPast
+
+  private func cameraErrored(_ detail: String) {
+    let expected = streamState == .stopping || Date().timeIntervalSince(lastExpectedStopAt) < 3
+      || UIApplication.shared.applicationState != .active
+    if expected {
+      onLog?("camera stopped (expected: app stopped it or phone locked): \(detail)")
+      return
+    }
+    lastError = "Glasses camera stopped unexpectedly (\(detail)). It restarts on the next question."
+  }
+
+  private func clearCameraError(_ why: String) {
+    guard let e = lastError, e.hasPrefix("Camera") || e.hasPrefix("Glasses camera") else { return }
+    lastError = nil
+    onLog?("camera error cleared (\(why))")
+  }
+
   func stopCamera() {
     cameraIdleWork?.cancel()
+    lastExpectedStopAt = Date()
     guard let cam = camera else { return }
     streamState = .stopping
     cam.stop()  // cascades to the stream; .stopped clears the rest
@@ -506,6 +529,7 @@ final class GlassesManager: ObservableObject {
     streamState = state
     onLog?("camera stream: \(String(describing: state))")
     if state == .streaming {
+      clearCameraError("stream is working again")
       // Report whether frames actually flow (build 6: "streaming" with 0 frames).
       Task { @MainActor [weak self] in
         try? await Task.sleep(nanoseconds: 3_000_000_000)
@@ -514,6 +538,9 @@ final class GlassesManager: ObservableObject {
       }
     }
     if state == .stopped {
+      if Date().timeIntervalSince(lastExpectedStopAt) < 5 || UIApplication.shared.applicationState != .active {
+        clearCameraError("camera stopped normally")
+      }
       streamBag.clear()
       camera?.stop()
       camera = nil

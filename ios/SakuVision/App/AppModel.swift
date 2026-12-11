@@ -110,6 +110,13 @@ final class AppModel: ObservableObject {
   private var wakeBarge = false
   private var wakeBargeTask: Task<Void, Never>?
   private var askSentAt = Date()
+  /// Build 22 stitching: the text of the question in progress, when he started speaking last,
+  /// whether Claude already started a tool, and words he added while a tool was running.
+  private var currentAskText = ""
+  private var speechStartedAt = Date.distantPast
+  private var toolStarted = false
+  private var addendum = ""
+  private var gapCheckScheduled = false
   private var watchdog: DispatchWorkItem?
   private var stateTimer: Timer?
   private var frameSentForWake = false
@@ -144,6 +151,7 @@ final class AppModel: ObservableObject {
     Task {
       if await listener.requestAuthorization() {
         refreshListening()
+        LocationService.shared.requestAuthorizationIfNeeded()
       } else {
         speaker.sayLocal("Microphone or speech permission is off. Turn it on in Settings.")
       }
@@ -159,6 +167,8 @@ final class AppModel: ObservableObject {
   private func applySettings() {
     listener.silenceSeconds = settings.silenceSeconds
     AudioSessionController.shared.hiFiEnabled = settings.usesHiFiVoice
+    ThinkingSound.shared.choice = settings.thinkingSoundName
+    ThinkingSound.shared.volume = Float(settings.thinkingSoundVolume)
     speaker.configure(voiceIdentifier: settings.voiceIdentifier, rate: settings.speechRate)
     server.update(settings: settings)
     refreshListening()
@@ -322,6 +332,9 @@ final class AppModel: ObservableObject {
   private func wire() {
     speaker.onLog = { [weak self] in self?.trace($0) }
     AudioSessionController.shared.onLog = { [weak self] in self?.trace($0) }
+    ThinkingSound.shared.onLog = { [weak self] in self?.trace($0) }
+    LocationService.shared.onLog = { [weak self] in self?.trace($0) }
+    AudioSessionController.shared.onBecameActive = { [weak self] in self?.appBecameActive() }
     speaker.beforeSpeaking = { done in AudioSessionController.shared.enterSpeakMode(done: done) }
     listener.onLog = { [weak self] in self?.trace($0) }
     TurnDetector.shared.preload { [weak self] msg in
@@ -371,10 +384,63 @@ final class AppModel: ObservableObject {
     switch phase {
     case .listening: wantListening = true
     case .speaking: wantListening = settings.voiceBargeIn || settings.alwaysListening
-    case .thinking: wantListening = settings.alwaysListening
+    case .thinking: wantListening = true   // build 22: he may keep talking (stitching)
     case .idle: wantListening = settings.alwaysListening || Date() < armedUntil
     }
     if wantListening { listener.start() } else { listener.stop() }
+  }
+
+  /// Thinking sound (build 22): while Claude thinks, or works between spoken lines; the
+  /// "waiting" ticks while the question is not delivered; silent while he is talking.
+  private func updateThinkingSound() {
+    let ts = ThinkingSound.shared
+    if listener.heardSomething && (phase == .thinking || phase == .listening) {
+      ts.stop(fade: 0.15)   // he is talking (stitching): keep the mic clear
+      return
+    }
+    switch phase {
+    case .thinking:
+      let waiting = (outgoing != nil && !server.isConnected) || outgoing?.toldOffline == true
+      ts.start(waiting ? .waiting : .thinking)
+    case .speaking:
+      // Between spoken lines while a tool runs: back after 1.5 s of silence.
+      if !answerComplete, !speaker.isPlayingItem, Date().timeIntervalSince(speaker.lastItemEndedAt) > 1.5 {
+        ts.start(.thinking)
+      } else if speaker.isPlayingItem || answerComplete {
+        ts.stop(fade: 0.2)
+      }
+      if !answerComplete, !gapCheckScheduled {
+        gapCheckScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+          guard let self else { return }
+          self.gapCheckScheduled = false
+          if self.phase == .speaking { self.updateThinkingSound() }
+        }
+      }
+    default:
+      ts.stop(fade: 0.25)
+    }
+  }
+
+  private func appBecameActive() {
+    let asc = AudioSessionController.shared
+    if asc.heldInSpeakWhileLocked && phase != .speaking {
+      asc.enterListenMode()
+    }
+    if phase == .idle { finishConversation() }
+  }
+
+  /// Back to waiting for "Hey Claude": hand the audio back (music may resume). The mic stops for
+  /// a moment because iOS will not release a session whose microphone is running.
+  private func finishConversation() {
+    let asc = AudioSessionController.shared
+    guard asc.canEndConversationNow else {
+      asc.inConversation = false
+      return
+    }
+    listener.pauseForSessionChange()
+    asc.endConversation()
+    listener.routeChanged()
   }
 
   private func set(_ p: Phase) {
@@ -386,6 +452,13 @@ final class AppModel: ObservableObject {
     if p != .speaking && !(p == .listening && wakeBarge) { AudioSessionController.shared.enterListenMode() }
     // Word log only while he talks to Claude (see SpeechListener.logWords).
     listener.logWords = p != .idle
+    // Conversation (build 22): exclusive audio from the first hi-fi switch until back to idle.
+    if p == .idle {
+      finishConversation()
+    } else {
+      AudioSessionController.shared.inConversation = true
+    }
+    updateThinkingSound()
     refreshListening()
     sendState()
   }
@@ -411,6 +484,7 @@ final class AppModel: ObservableObject {
   }
 
   private func arm(for seconds: Double) {
+    AudioSessionController.shared.inConversation = true
     armedUntil = Date().addingTimeInterval(seconds)
     listener.reset()
     set(.listening)
@@ -471,6 +545,8 @@ final class AppModel: ObservableObject {
   }
 
   private func speechStarted(_ text: String) {
+    speechStartedAt = Date()
+    updateThinkingSound()
     bargeInIfNeeded(text)
 
     // A follow-up question (no new tap) also gets a fresh picture.
@@ -568,6 +644,8 @@ final class AppModel: ObservableObject {
     let chimed = wakeChimed
     wakeChimed = false
     var text = raw
+    defer { updateThinkingSound() }
+    if phase == .thinking, stitchIfStillThinking(raw) { return }
     if wakeBarge {
       // Interrupted with "Hey Claude": the question is what he said after it.
       wakeBarge = false
@@ -639,10 +717,15 @@ final class AppModel: ObservableObject {
 
   // MARK: - Ask / answer
 
-  func ask(_ text: String, forcePhoto: Bool = false) {
+  /// Sends words already shown in the chat (build 22 addendum) as a new message.
+  private func askWithoutBubble(_ text: String) { ask(text, bubble: false) }
+
+  func ask(_ text: String, forcePhoto: Bool = false, bubble: Bool = true) {
     let line = Line(fromUser: true, text: text)
-    transcript.append(line)
-    trimTranscript()
+    if bubble {
+      transcript.append(line)
+      trimTranscript()
+    }
     // Not delivered yet (offline): join it to the waiting question, sent as one under a new id.
     if let waiting = outgoing {
       server.send(["t": "cancel", "id": waiting.id])
@@ -651,6 +734,7 @@ final class AppModel: ObservableObject {
                             useFrame: waiting.useFrame, toldOffline: waiting.toldOffline)
       outgoing = merged
       currentAskID = merged.id
+      currentAskText = merged.text
       trace("ask joined to the undelivered one (\(merged.lineIDs.count) messages): \"\(text)\"")
       setStatus(merged.lineIDs, "Waiting to send")
       sendOutgoing()
@@ -660,6 +744,8 @@ final class AppModel: ObservableObject {
     let id = UUID().uuidString
     currentAskID = id
     askSentAt = Date()
+    currentAskText = text
+    toolStarted = false
     receivedSeqs = []
     answerComplete = false
     let useFrame = settings.useCamera
@@ -698,6 +784,43 @@ final class AppModel: ObservableObject {
     // The 20 s "no answer" timer starts when the server confirms it has the question.
   }
 
+  // MARK: - Stitching (build 22)
+
+  /// He kept talking after his message was sent, before Claude's answer started: join the new
+  /// words to it (one chat bubble) and ask again as one message, cancelling the first (its id is
+  /// cancelled on the server, so it is never answered). If Claude already started a tool, the
+  /// turn is NOT cancelled (no half-done actions); the words go in right after the answer.
+  /// Guards against background talk: 2+ words, started within 6 s of sending, no wake word.
+  private func stitchIfStillThinking(_ raw: String) -> Bool {
+    guard let id = currentAskID, receivedSeqs.isEmpty, AppModel.stripWakeWord(raw) == nil else { return false }
+    let extra = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    let gap = speechStartedAt.timeIntervalSince(askSentAt)
+    guard extra.split(separator: " ").count >= 2, gap < 6 else {
+      trace(String(format: "words while thinking not added (%d words, started %.1f s after sending): \"%@\"",
+                   extra.split(separator: " ").count, gap, extra))
+      return false
+    }
+    if let i = transcript.lastIndex(where: { $0.fromUser }) { transcript[i].text += " " + extra }
+    if toolStarted {
+      addendum = addendum.isEmpty ? extra : addendum + " " + extra
+      trace("words while Claude works: kept for right after the answer: \"\(extra)\"")
+      return true
+    }
+    let joined = currentAskText + " " + extra
+    trace("stitched: added to the message still being thought about: \"\(extra)\"")
+    server.send(["t": "cancel", "id": id])
+    let newID = UUID().uuidString
+    currentAskID = newID
+    currentAskText = joined
+    receivedSeqs = []
+    answerComplete = false
+    let lineIDs = outgoing?.lineIDs ?? transcript.last(where: { $0.fromUser }).map { [$0.id] } ?? []
+    outgoing = Outgoing(id: newID, text: joined, lineIDs: lineIDs, createdAt: outgoing?.createdAt ?? askSentAt,
+                        useFrame: false, toldOffline: outgoing?.toldOffline ?? false)
+    sendOutgoing()
+    return true
+  }
+
   // MARK: - Delivery (build 21)
 
   /// Send the waiting question (again). Without a receipt within 3 s the link is taken as dead:
@@ -719,6 +842,7 @@ final class AppModel: ObservableObject {
         self.outgoing?.toldOffline = true
         self.speaker.sayLocal("I lost the connection. I'll send it when it's back.")
       }
+      self.updateThinkingSound()
       self.server.forceReconnect(reason: "No receipt from the server")
     }
   }
@@ -740,6 +864,8 @@ final class AppModel: ObservableObject {
 
   func interrupt() {
     trace("interrupt")
+    addendum = ""
+    ThinkingSound.shared.stop(fade: 0.1)
     if let id = currentAskID { server.send(["t": "cancel", "id": id]) }
     if let o = outgoing {
       // He stopped it before it was delivered: it will not be sent.
@@ -845,6 +971,7 @@ final class AppModel: ObservableObject {
       outgoing = nil
       setStatus(o.lineIDs, nil)
       trace(String(format: "question delivered (receipt after %.1f s)", Date().timeIntervalSince(o.createdAt)))
+      updateThinkingSound()
       if phase == .thinking { startWatchdog(seconds: 20) }
     case "say":
       guard let id, id == currentAskID, let text = m["text"] as? String else {
@@ -854,6 +981,7 @@ final class AppModel: ObservableObject {
       let seq = (m["seq"] as? Int) ?? (m["seq"] as? NSNumber)?.intValue ?? 0
       guard !receivedSeqs.contains(seq) else { return }   // replayed after a reconnect
       receivedSeqs.insert(seq)
+      ThinkingSound.shared.stop(fade: 0.15)
       watchdog?.cancel()
       if seq == 0 {
         lastLatency = String(format: "%.1f s to first word", Date().timeIntervalSince(askSentAt))
@@ -865,13 +993,28 @@ final class AppModel: ObservableObject {
       let audio = (m["audio"] as? String).flatMap { Data(base64Encoded: $0) }
       if audio == nil && settings.usesServerVoice { trace("say seq=\(seq) came without server audio") }
       speaker.enqueue(id: id, seq: seq, text: text, audio: audio)
+    case "phoneRequest":
+      // The voice Claude's location tool (build 22): GPS + Apple Maps on this phone.
+      guard let rid = m["reqId"] as? String else { return }
+      let kind = (m["kind"] as? String) ?? "?"
+      trace("location request: \(kind) \((m["query"] as? String) ?? (m["destination"] as? String) ?? "")")
+      Task { @MainActor in
+        var r = await LocationService.shared.handle(m)
+        r["t"] = "phoneReply"
+        r["reqId"] = rid
+        self.server.send(r)
+        self.trace("location \(kind): ok=\((r["ok"] as? Bool) == true)\((r["error"] as? String).map { " (" + $0 + ")" } ?? "")")
+      }
     case "working":
       guard id == currentAskID else { return }
+      toolStarted = true
+      updateThinkingSound()
       startWatchdog(seconds: 180)  // tool work can take a while
     case "done":
       trace("done \(id ?? "nil") phase=\(phase.rawValue)")
       guard let id, id == currentAskID else { return }
       answerComplete = true
+      updateThinkingSound()
       watchdog?.cancel()
       speaker.markDone(id: id)
       if phase == .thinking {
@@ -926,6 +1069,14 @@ final class AppModel: ObservableObject {
       return
     }
     currentAskID = nil
+    if !addendum.isEmpty {
+      // Words he added while Claude was working: send them now as the next message.
+      let extra = addendum
+      addendum = ""
+      trace("sending the words he added while Claude worked")
+      askWithoutBubble("(He added this while you were working on his last message:) " + extra)
+      return
+    }
     followUp()
   }
 
@@ -984,9 +1135,11 @@ final class AppModel: ObservableObject {
     let c = MPRemoteCommandCenter.shared()
     for command in [c.togglePlayPauseCommand, c.playCommand, c.pauseCommand] {
       command.isEnabled = true
+      let name = command === c.togglePlayPauseCommand ? "togglePlayPause" : command === c.playCommand ? "play" : "pause"
       command.addTarget { [weak self] _ in
         Task { @MainActor in
           guard let self else { return }
+          self.trace("remote command \(name) (other audio playing=\(AVAudioSession.sharedInstance().isOtherAudioPlaying))")
           // Switching hi-fi <-> glasses mic makes iOS send "pause" (like headphones unplugged);
           // build 18 took that for a tap and cancelled the follow-up listening. Ignore it.
           let since = Date().timeIntervalSince(AudioSessionController.shared.lastSwitchAt)

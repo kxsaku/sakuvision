@@ -595,6 +595,27 @@ class Hub:
         # Phone questions by id (build 21): a resent question is never answered twice, and an answer
         # cut off by a dropped connection is replayed from where the phone stopped receiving.
         self.turns: dict[str, dict] = {}
+        # Requests to the phone (location, Apple Maps), answered by "phoneReply" (build 22).
+        self.phone_waits: dict[str, asyncio.Future] = {}
+
+    async def phone_request(self, kind: str, params: dict, timeout: float) -> dict:
+        """Ask the phone app for something only it can do (GPS, Apple Maps). Returns its reply
+        ({"ok": bool, ...}) or {"ok": False, "error": ...}."""
+        ph = self.phone_ws()
+        if ph is None:
+            return {"ok": False, "error": "the SakuVision app is not connected"}
+        if phone_build() < 22:
+            return {"ok": False, "error": "the phone app is too old for this (needs build 22)"}
+        rid = uuid.uuid4().hex[:10]
+        fut = asyncio.get_running_loop().create_future()
+        self.phone_waits[rid] = fut
+        try:
+            await _safe_send(ph, {"t": "phoneRequest", "reqId": rid, "kind": kind, **params})
+            return await asyncio.wait_for(fut, timeout)
+        except asyncio.TimeoutError:
+            return {"ok": False, "error": f"the phone did not answer within {timeout:.0f} s"}
+        finally:
+            self.phone_waits.pop(rid, None)
 
     def remember_turn(self, tid: str) -> None:
         now = time.time()
@@ -847,6 +868,10 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
                 # Reconnected mid-answer: send the sentences the phone has not received yet.
                 n = await replay_turn(j["id"], int(j.get("have", -1)), ws)
                 log.info("resume %s after seq %s: replayed %d parts", j["id"], j.get("have"), n)
+            elif t == "phoneReply" and j.get("reqId"):
+                f = hub.phone_waits.get(j["reqId"])
+                if f and not f.done():
+                    f.set_result(j)
             elif t == "cancel":
                 await hub.worker.cancel(j.get("id", ""))
             elif t == "hello":
@@ -975,6 +1000,58 @@ async def internal_look(request: web.Request) -> web.Response:
                          "w": lp.get("w"), "h": lp.get("h"), "jpeg": base64.b64encode(f[1]).decode()})
     log.info("look sharp=%s: %s %d KB, %.0f ms", sharp, src, len(f[1]) // 1024, (time.time() - t0) * 1000)
     return web.Response(body=f[1], content_type="image/jpeg", headers={"X-SakuVision-Note": note})
+
+
+LOCATION_TIMEOUTS = {"where": 15.0, "nearby": 15.0, "route": 20.0}
+
+
+async def internal_location(request: web.Request) -> web.Response:
+    """camera_mcp.py location tool (build 22). where / nearby / route are answered by the phone
+    (iPhone GPS + Apple Maps); weather = Open-Meteo with the position rounded to ~1 km.
+    His position goes only to this server, Claude (Anthropic) and, for searches, Apple."""
+    if not allowed(request) or not (request.remote or "").startswith("127."):
+        return web.Response(status=401)
+    try:
+        j = await request.json()
+    except Exception:
+        j = {}
+    action = str(j.get("action") or "where")
+    t0 = time.time()
+    if action == "weather":
+        r = await hub.phone_request("where", {"geocode": False}, LOCATION_TIMEOUTS["where"])
+        if not r.get("ok"):
+            return web.json_response(r)
+        lat, lon = round(float(r["lat"]), 2), round(float(r["lon"]), 2)
+        url = ("https://api.open-meteo.com/v1/forecast?latitude=%s&longitude=%s&timezone=auto"
+               "&current=temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,"
+               "weather_code,wind_speed_10m,is_day"
+               "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code,"
+               "sunrise,sunset&forecast_days=2&temperature_unit=fahrenheit&wind_speed_unit=mph"
+               "&precipitation_unit=inch") % (lat, lon)
+        try:
+            async with ClientSession(timeout=ClientTimeout(total=10)) as s:
+                async with s.get(url) as resp:
+                    w = await resp.json()
+        except Exception as e:
+            return web.json_response({"ok": False, "error": f"weather service unreachable: {e}"})
+        hub.event("location", "Claude checked the weather for his area")
+        log.info("location weather: %.0f ms", (time.time() - t0) * 1000)
+        return web.json_response({"ok": True, "note": "Open-Meteo, position rounded to about 1 km; "
+                                  "weather_code is WMO (0 clear, 1-3 partly cloudy/overcast, 45/48 fog, "
+                                  "51-67 drizzle/rain, 71-77 snow, 80-82 showers, 95-99 thunderstorm)",
+                                  "current": w.get("current"), "daily": w.get("daily")})
+    if action not in LOCATION_TIMEOUTS:
+        return web.json_response({"ok": False, "error": f"unknown action {action}"})
+    params = {k: j[k] for k in ("query", "radius", "destination", "mode") if j.get(k) not in (None, "")}
+    if action == "where":
+        params["geocode"] = True
+    r = await hub.phone_request(action, params, LOCATION_TIMEOUTS[action])
+    hub.event("location", f"Claude used location: {action}" + (f" ({params.get('query') or params.get('destination')})"
+                                                               if params.get("query") or params.get("destination") else ""))
+    log.info("location %s %s: ok=%s %.0f ms", action, params, r.get("ok"), (time.time() - t0) * 1000)
+    r.pop("t", None)
+    r.pop("reqId", None)
+    return web.json_response(r)
 
 
 async def internal_confirm(request: web.Request) -> web.Response:
@@ -1157,6 +1234,7 @@ def main() -> None:
     app.router.add_get("/internal/look", internal_look)
     app.router.add_route("*", "/internal/model", internal_model)
     app.router.add_get("/internal/confirm", internal_confirm)
+    app.router.add_post("/internal/location", internal_location)
     app.on_startup.append(on_start)
     app.on_cleanup.append(on_stop)
     web.run_app(app, host="0.0.0.0", port=PORT, access_log=None, print=None)

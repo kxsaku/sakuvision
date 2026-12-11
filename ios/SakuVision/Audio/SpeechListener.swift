@@ -66,13 +66,17 @@ final class SpeechListener: ObservableObject {
   private var silenceWork: DispatchWorkItem?
   private var recycleWork: DispatchWorkItem?
   private var restartWork: DispatchWorkItem?
-  private var heardSomething = false
+  private(set) var heardSomething = false
   /// The one extra wait after unfinished words was used for this utterance.
   private var extendedPause = false
   /// Bumped per recognition task so late callbacks from an old task are dropped.
   private var taskGeneration = 0
   private var tapInstalled = false
   private var formatRetries = 0
+  /// The microphone has failed to start since this moment (build 22: a deaf mic is announced
+  /// with a sound; on Dec 11 it was silently deaf for ~28 s with the phone locked).
+  private var deafSince: Date?
+  private var deafAlertAt = Date.distantPast
   /// The request the always-running microphone tap feeds (read on the audio thread).
   private let sink = RequestSink()
   /// The utterance's audio at 16 kHz for the turn model, and the "still making sound" check.
@@ -136,6 +140,12 @@ final class SpeechListener: ObservableObject {
     scheduleRestart(after: 0.05)
   }
 
+  /// Stop the microphone for an audio-session change (build 22); routeChanged() restarts it.
+  func pauseForSessionChange() {
+    end()
+    stopEngine()
+  }
+
   /// Audio route changed (glasses connected/disconnected): rebuild the engine tap.
   func routeChanged() {
     guard shouldRun else { return }
@@ -184,12 +194,27 @@ final class SpeechListener: ObservableObject {
       if bg, Date().timeIntervalSince(asc.lastSwitchAt) < 8, !asc.hiFiBlockedInBackground {
         asc.hiFiBlockedInBackground = true
         onLog?("hi-fi switching off while locked (the mic could not restart after it)")
-        asc.enterListenMode()
       }
       input.removeTap(onBus: 0)
       tapInstalled = false
-      scheduleRestart(after: 1)
+      if deafSince == nil { deafSince = Date() }
+      var retry = 1.0
+      if let since = deafSince, Date().timeIntervalSince(since) > 2, Date().timeIntervalSince(deafAlertAt) > 20 {
+        // Tell him (a falling two-tone) and retry while it plays: iOS may allow starting the
+        // microphone in the background while the app is playing audio (unproven; logged).
+        deafAlertAt = Date()
+        ThinkingSound.shared.micDeafAlert()
+        onLog?(String(format: "MICROPHONE DEAF for %.0f s%@: alert sound played, retrying during it",
+                      Date().timeIntervalSince(since), bg ? " (phone locked; it comes back when the app is on screen)" : ""))
+        retry = 0.2
+      }
+      scheduleRestart(after: retry)
       return false
+    }
+    if let since = deafSince {
+      onLog?(String(format: "microphone back after %.1f s deaf%@", Date().timeIntervalSince(since),
+                    Date().timeIntervalSince(deafAlertAt) < 1 ? " (restarted while the alert played)" : ""))
+      deafSince = nil
     }
     onLog?("microphone started")
     return true

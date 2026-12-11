@@ -59,6 +59,26 @@ struct SettingsView: View {
           Toggle("\"Hey Claude\" over an answer stops it", isOn: $draft.voiceBargeIn)
           Toggle("Hi-fi voice in the glasses", isOn: Binding(
             get: { draft.usesHiFiVoice }, set: { draft.hiFiVoice = $0 }))
+          Picker("Thinking sound", selection: Binding(
+            get: { draft.thinkingSoundName }, set: { draft.thinkingSound = $0 })) {
+            Text("Pulse").tag("pulse")
+            Text("Glass").tag("glass")
+            Text("Hum").tag("hum")
+            Text("Off").tag("off")
+          }
+          .onChange(of: draft.thinkingSoundName) { _, name in
+            ThinkingSound.shared.preview(name, volume: Float(draft.thinkingSoundVolume))
+          }
+          if draft.thinkingSoundName != "off" {
+            HStack {
+              Text("Volume")
+              Slider(value: Binding(
+                get: { draft.thinkingSoundVolume }, set: { draft.thinkingVolume = $0 }), in: 0.05...1,
+                onEditingChanged: { editing in
+                  if !editing { ThinkingSound.shared.preview(draft.thinkingSoundName, volume: Float(draft.thinkingSoundVolume)) }
+                })
+            }
+          }
         } header: {
           Text("Behaviour")
         } footer: {

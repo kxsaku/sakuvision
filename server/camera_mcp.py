@@ -56,6 +56,51 @@ MODEL_TOOL = {
 }
 
 
+LOCATION_TOOL = {
+    "name": "location",
+    "description": (
+        "Brandon's real location from his iPhone (GPS) and Apple Maps. Call ONLY when the question needs where "
+        "he is: 'where am I', what's nearby/around here, how far/how long to get somewhere, directions, local "
+        "weather, what building or place he is looking at (combine with look). Never call it otherwise. Actions: "
+        "where (address, city, coordinates, accuracy, heading, speed); nearby (query like 'coffee', 'gas station', "
+        "'Target'; optional radius in meters, default 2000; returns name, address, distance, phone, website); "
+        "route (destination = a place name or address; mode walk, drive or transit; returns travel time and "
+        "distance); weather (current + today and tomorrow). Opening hours and reviews are NOT included: get them "
+        "with a web search by business NAME and CITY only (never coordinates or his street address), prefer the "
+        "business's own site, compare with one other current listing, mention holidays or disagreement, and offer "
+        "the phone number. A building or place identification is a guess: say so."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["where", "nearby", "route", "weather"]},
+            "query": {"type": "string", "description": "nearby: what to look for"},
+            "radius": {"type": "number", "description": "nearby: search radius in meters"},
+            "destination": {"type": "string", "description": "route: place name or address"},
+            "mode": {"type": "string", "enum": ["walk", "drive", "transit"], "description": "route: how he travels"},
+        },
+        "required": ["action"],
+    },
+    "_meta": {"anthropic/alwaysLoad": True},
+}
+
+
+def location_call(args: dict) -> dict:
+    url = f"http://127.0.0.1:{PORT}/internal/location"
+    req = urllib.request.Request(url, data=json.dumps(args).encode(), method="POST",
+                                 headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            body = json.loads(r.read().decode(errors="replace") or "{}")
+    except Exception as e:
+        return {"content": [{"type": "text", "text": f"Location unavailable: {e}"}], "isError": True}
+    if not body.get("ok"):
+        return {"content": [{"type": "text", "text": "Location unavailable: " + str(body.get("error") or "unknown")
+                             + ". Tell him in one short sentence."}], "isError": True}
+    body.pop("ok", None)
+    return {"content": [{"type": "text", "text": json.dumps(body, ensure_ascii=False)}]}
+
+
 def fetch(sharp: bool) -> dict:
     url = f"http://127.0.0.1:{PORT}/internal/look?sharp={'1' if sharp else '0'}"
     req = urllib.request.Request(url, headers={"Authorization": f"Bearer {TOKEN}"})
@@ -116,12 +161,14 @@ def main() -> None:
             reply(mid, {"protocolVersion": ver, "capabilities": {"tools": {}},
                         "serverInfo": {"name": "sakuvision", "version": "1.0"}})
         elif method == "tools/list":
-            reply(mid, {"tools": [TOOL, MODEL_TOOL]})
+            reply(mid, {"tools": [TOOL, MODEL_TOOL, LOCATION_TOOL]})
         elif method == "tools/call":
             p = m.get("params") or {}
             args = p.get("arguments") or {}
             if p.get("name") == "look":
                 reply(mid, fetch(bool(args.get("sharp"))))
+            elif p.get("name") == "location":
+                reply(mid, location_call(args))
             elif p.get("name") == "switch_model":
                 reply(mid, model_call(str(args.get("model") or "").strip()))
             else:

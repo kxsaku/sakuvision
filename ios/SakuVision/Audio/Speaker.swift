@@ -21,6 +21,9 @@ final class Speaker: NSObject, ObservableObject {
   private var playingMentionsClaude = false
   private var mentionedClaudeUntil = Date.distantPast
   var mentionsClaudeNow: Bool { playingMentionsClaude || Date() < mentionedClaudeUntil }
+  /// A sentence is playing right now (build 22: the thinking sound fills the gaps between them).
+  var isPlayingItem: Bool { busy }
+  private(set) var lastItemEndedAt = Date.distantPast
 
   private struct Item {
     let text: String
@@ -255,6 +258,7 @@ final class Speaker: NSObject, ObservableObject {
 
   fileprivate func itemEnded() {
     lastOutputEnd = Date()
+    lastItemEndedAt = Date()
     if playingMentionsClaude { mentionedClaudeUntil = Date().addingTimeInterval(0.4) }
     playingMentionsClaude = false
     prerolling = false

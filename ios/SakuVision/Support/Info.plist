@@ -84,6 +84,10 @@
 	<string>SakuVision turns what you say into text on this iPhone.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>SakuVision can use the iPhone camera when the glasses are not connected.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>When you ask Claude where you are or what is nearby, SakuVision looks up your location for that answer.</string>
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+	<string>Lets Claude answer "where am I" and "what's nearby" even with the phone locked. Only used when you ask.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>SakuVision talks to your home server.</string>
 	<!-- Personal sideload: plain ws:// to the home server over Tailscale/LAN. -->
