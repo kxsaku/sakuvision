@@ -119,6 +119,13 @@ final class AppModel: ObservableObject {
   private var gapCheckScheduled = false
   /// No thinking sound while Claude prepares a greeting he did not ask for.
   private var quietThinking = false
+  /// Item 8 (Dec 11): Claude's reports after background work that arrived while he was busy;
+  /// claimed (server replays them) as soon as he is not talking.
+  private var pendingUpdates: [String] = []
+  /// Item 8: he cut in while Claude was WORKING (tool running). The work is not stopped: what he
+  /// says is added to it ("add"), unless it means stop. Messages for that turn wait meanwhile.
+  private var softBargeID: String?
+  private var heldMessages: [[String: Any]] = []
   private var watchdog: DispatchWorkItem?
   private var stateTimer: Timer?
   private var frameSentForWake = false
@@ -462,6 +469,12 @@ final class AppModel: ObservableObject {
     // Conversation (build 22): exclusive audio from the first hi-fi switch until back to idle.
     if p == .idle {
       finishConversation()
+      if !pendingUpdates.isEmpty {
+        Task { @MainActor [weak self] in
+          try? await Task.sleep(nanoseconds: 300_000_000)
+          self?.claimPendingUpdate()
+        }
+      }
     } else {
       AudioSessionController.shared.inConversation = true
     }
@@ -476,7 +489,7 @@ final class AppModel: ObservableObject {
   func wake() {
     switch phase {
     case .speaking, .thinking:
-      interrupt()
+      if !softInterrupt() { interrupt() }
       arm(for: 10)
     case .listening:
       // Second tap while listening: cancel.
@@ -501,6 +514,10 @@ final class AppModel: ObservableObject {
       try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000) + 200_000_000)
       guard let self, self.phase == .listening, self.armedUntil == deadline, self.listener.partial.isEmpty
       else { return }
+      if self.softBargeID != nil {
+        self.finishSoftBarge(nil)
+        return
+      }
       self.set(.idle)
     }
   }
@@ -589,7 +606,7 @@ final class AppModel: ObservableObject {
         return
       }
       self.trace("barge-in by \"Hey Claude\"")
-      self.interrupt()
+      if !self.softInterrupt() { self.interrupt() }
       self.earcon()
       self.wakeBarge = true
       self.armedUntil = Date().addingTimeInterval(10)
@@ -653,6 +670,16 @@ final class AppModel: ObservableObject {
     var text = raw
     defer { updateThinkingSound() }
     if phase == .thinking, stitchIfStillThinking(raw) { return }
+    if softBargeID != nil {
+      wakeBarge = false
+      let words = AppModel.textAfterInterruptPhrase(raw) ?? AppModel.stripWakeWord(raw) ?? raw
+      if words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, raw.lowercased().contains("claude") {
+        arm(for: 10)   // just "Hey Claude": wait for what he wants to say (the work keeps running)
+        return
+      }
+      finishSoftBarge(words)
+      return
+    }
     if wakeBarge {
       // Interrupted with "Hey Claude": the question is what he said after it.
       wakeBarge = false
@@ -925,6 +952,10 @@ final class AppModel: ObservableObject {
   private func serverMessage(_ m: [String: Any]) {
     guard let t = m["t"] as? String else { return }
     let id = m["id"] as? String
+    if let sb = softBargeID, id == sb, ["say", "done", "error", "working"].contains(t) {
+      heldMessages.append(m)   // he is talking over Claude's work: play it once he is done
+      return
+    }
     switch t {
     case "ready", "modes":
       if let list = m["modes"] as? [[String: Any]] {
@@ -1021,6 +1052,14 @@ final class AppModel: ObservableObject {
       // Claude speaks first (build 22: greeting when the glasses go on). Only when idle: never
       // over a conversation; otherwise the server's turn is cancelled.
       guard let id else { return }
+      if (m["why"] as? String) == "update" {
+        // Item 8: Claude reporting back on its own (a background job finished). Never dropped:
+        // spoken now if he is not talking, otherwise as soon as he stops.
+        pendingUpdates.append(id)
+        trace("Claude is reporting back on its own (\(id)): \(canTakeUpdateNow ? "speaking it now" : "waiting until he is free")")
+        claimPendingUpdate()
+        return
+      }
       guard phase == .idle, currentAskID == nil, outgoing == nil else {
         trace("greeting skipped: busy (\(phase.rawValue))")
         server.send(["t": "cancel", "id": id])
@@ -1037,6 +1076,15 @@ final class AppModel: ObservableObject {
       armedUntil = .distantPast
       set(.thinking)
       startWatchdog(seconds: 30)
+    case "addAsked":
+      // Item 8: the turn he added to had already ended; his words were asked as a new question.
+      guard let id, id == currentAskID, let nid = m["newId"] as? String else { return }
+      currentAskID = nid
+      receivedSeqs = []
+      answerComplete = false
+      toolStarted = false
+      askSentAt = Date()
+      trace("his added words became a new question (the work had finished)")
     case "phoneRequest":
       // The voice Claude's location tool (build 22): GPS + Apple Maps on this phone.
       guard let rid = m["reqId"] as? String else { return }
@@ -1124,6 +1172,92 @@ final class AppModel: ObservableObject {
     followUp()
   }
 
+  // MARK: - Item 8: background reports and talking while Claude works
+
+  private var canTakeUpdateNow: Bool {
+    guard currentAskID == nil, outgoing == nil, softBargeID == nil else { return false }
+    if phase == .idle { return true }
+    return phase == .listening && listener.partial.isEmpty && !wakeBarge
+  }
+
+  /// Play the oldest waiting background report if he is free; otherwise check again shortly.
+  private func claimPendingUpdate() {
+    guard let id = pendingUpdates.first else { return }
+    guard canTakeUpdateNow else {
+      Task { @MainActor [weak self] in
+        try? await Task.sleep(nanoseconds: 1_000_000_000)
+        self?.claimPendingUpdate()
+      }
+      return
+    }
+    pendingUpdates.removeFirst()
+    trace("speaking Claude's report \(id)")
+    currentAskID = id
+    askSentAt = Date()
+    currentAskText = ""
+    receivedSeqs = []
+    answerComplete = false
+    toolStarted = false
+    quietThinking = true
+    armedUntil = .distantPast
+    set(.thinking)
+    startWatchdog(seconds: 120)
+    // Anything already said for it while we waited is replayed; the rest streams in.
+    server.send(["t": "resume", "id": id, "have": -1])
+  }
+
+  /// He cut in while Claude was working: stop the voice, keep the work running, listen.
+  private func softInterrupt() -> Bool {
+    guard let id = currentAskID, toolStarted, !answerComplete, outgoing == nil else { return false }
+    trace("he cut in while Claude works: voice stopped, the work keeps running")
+    softBargeID = id
+    heldMessages = []
+    addendum = ""
+    ThinkingSound.shared.stop(fade: 0.1)
+    watchdog?.cancel()
+    speaker.stop()
+    return true
+  }
+
+  static let stopPhrases = ["stop", "cancel", "never mind", "nevermind", "forget it", "abort", "stop that",
+                            "stop it", "stop working", "quit", "hold on stop", "that's enough", "enough"]
+
+  static func meansStop(_ text: String) -> Bool {
+    let t = text.lowercased().filter { $0.isLetter || $0 == " " || $0 == "'" }
+      .trimmingCharacters(in: .whitespaces)
+    guard !t.isEmpty, t.split(separator: " ").count <= 5 else { return false }
+    return stopPhrases.contains { t == $0 || t.hasPrefix($0 + " ") || t.hasSuffix(" " + $0) }
+  }
+
+  /// His words after a soft cut-in: stop the work only if they mean stop; otherwise add them.
+  private func finishSoftBarge(_ words: String?) {
+    guard let id = softBargeID else { return }
+    softBargeID = nil
+    let held = heldMessages
+    heldMessages = []
+    let text = (words ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if !text.isEmpty, AppModel.meansStop(text) {
+      trace("he said stop (\"\(text)\"): stopping the work")
+      currentAskID = id
+      interrupt()
+      set(.idle)
+      return
+    }
+    if !text.isEmpty {
+      transcript.append(Line(fromUser: true, text: text))
+      trimTranscript()
+      server.send(["t": "add", "id": id, "text": text, "newId": UUID().uuidString,
+                   "voice": voicePayload, "mode": settings.mode])
+      trace("added his words to the running work: \"\(text)\"")
+    } else {
+      trace("nothing said after the cut-in: back to Claude's work")
+    }
+    currentAskID = id
+    set(.thinking)
+    startWatchdog(seconds: 180)
+    for msg in held { serverMessage(msg) }
+  }
+
   private func followUp() {
     if !phoneCam { glasses.scheduleCameraStop(after: settings.cameraIdleSeconds) }
     armedUntil = Date().addingTimeInterval(settings.followUpSeconds)
@@ -1187,8 +1321,11 @@ final class AppModel: ObservableObject {
           self.trace("remote command \(name) (other audio playing=\(AVAudioSession.sharedInstance().isOtherAudioPlaying))")
           // Switching hi-fi <-> glasses mic makes iOS send "pause" (like headphones unplugged);
           // build 18 took that for a tap and cancelled the follow-up listening. Ignore it.
-          let since = Date().timeIntervalSince(AudioSessionController.shared.lastSwitchAt)
-          if since < 3 {
+          // Item 8 (Dec 11 17:41): a "play" came 2.7 s after the hi-fi switch, was taken for a tap
+          // and stopped his running job. Real taps don't come this way (2 days of logs): wider window.
+          let since = min(Date().timeIntervalSince(AudioSessionController.shared.lastSwitchAt),
+                          Date().timeIntervalSince(self.lastRouteChangeAt))
+          if since < 6 {
             self.trace(String(format: "remote command ignored (%.1f s after an audio switch)", since))
             return
           }
@@ -1199,5 +1336,10 @@ final class AppModel: ObservableObject {
       }
     }
     MPNowPlayingInfoCenter.default().nowPlayingInfo = [MPMediaItemPropertyTitle: "SakuVision"]
+    NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil,
+                                           queue: .main) { [weak self] _ in
+      Task { @MainActor in self?.lastRouteChangeAt = Date() }
+    }
   }
+  private var lastRouteChangeAt = Date.distantPast
 }

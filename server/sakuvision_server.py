@@ -232,8 +232,16 @@ class Turn:
         # phone fell back to the iPhone voice mid-answer (Dec 10). The timeout now only counts
         # time actually spent synthesizing that sentence.
         self.synth_slots = asyncio.Semaphore(2)
+        # Item 8 (Dec 11): spoken progress during long tool work.
+        self.last_spoken = time.monotonic()
+        self.tool_running = False
+        self.tool_desc = ""
+        self.tool_json = ""
+        self.updates = 0
 
     async def say(self, sentences: list[str]) -> None:
+        if any(x.strip() for x in sentences):
+            self.last_spoken = time.monotonic()
         for s in sentences:
             if self.cancelled:
                 return
@@ -292,11 +300,70 @@ class Turn:
             await asyncio.gather(self.last_send, return_exceptions=True)
 
 
+TOOL_WORDS = {"Bash": "running a command", "Read": "reading a file", "Edit": "editing a file",
+              "Write": "writing a file", "Grep": "searching files", "Glob": "looking for files",
+              "WebSearch": "searching the web", "WebFetch": "reading a web page", "Agent": "running a helper",
+              "Task": "running a helper"}
+
+
+def _ing(verb: str) -> str:
+    v = verb.lower()
+    irregular = {"run": "running", "get": "getting", "set": "setting", "stop": "stopping", "put": "putting",
+                 "be": "being", "see": "seeing", "use": "using", "make": "making", "write": "writing"}
+    if v in irregular:
+        return irregular[v]
+    if v.endswith("ing"):
+        return v
+    if v.endswith("e") and not v.endswith("ee"):
+        return v[:-1] + "ing"
+    return v + "ing"
+
+
+def tool_description(raw_json: str, name: str = "") -> str:
+    """A short spoken phrase for what a tool call is doing ("running the test suite")."""
+    try:
+        inp = json.loads(raw_json) if raw_json else {}
+    except ValueError:
+        inp = {}
+    d = str(inp.get("description") or "").strip().rstrip(".")
+    if d and len(d) <= 90 and re.match(r"^[A-Za-z]", d):
+        w = d.split(" ", 1)
+        return (_ing(w[0]) + (" " + w[1][0].lower() + w[1][1:] if len(w) > 1 and w[1] else "")).strip()
+    if inp.get("query"):
+        return "searching the web"
+    return TOOL_WORDS.get(name, "working on it") if name else ""
+
+
+PROGRESS_EVERY_S = 18      # Brandon: "a short spoken update roughly every 15-20 seconds"
+
+
+async def progress_ticker(t: "Turn") -> None:
+    """While a tool runs and nothing has been said for PROGRESS_EVERY_S, say one short line."""
+    lines_first = ["Still working on it. Right now I'm {d}.", "Still on it, {d}."]
+    lines_again = ["Still {d}.", "Still going. {D}.", "Almost there, still {d}.", "Still working."]
+    last = ""
+    while not t.done.is_set():
+        await asyncio.sleep(2)
+        if t.cancelled or t.done.is_set() or not t.tool_running:
+            continue
+        if time.monotonic() - t.last_spoken < PROGRESS_EVERY_S:
+            continue
+        d = t.tool_desc or "working on it"
+        pool = lines_first if t.updates == 0 or d != last else lines_again
+        line = pool[t.updates % len(pool)].format(d=d, D=d[:1].upper() + d[1:])
+        line = line.replace("Still working on it, working on it.", "Still working on it.")
+        last = d
+        t.updates += 1
+        log.info("progress update for %s: %s", t.id, line)
+        await t.say([line])
+
+
 class Worker:
     def __init__(self) -> None:
         self.proc: asyncio.subprocess.Process | None = None
         self.session_id: str | None = None
         self.turn: Turn | None = None
+        self.on_unprompted = None      # () -> Turn, set by the hub (item 8)
         self.lock = asyncio.Lock()
         self.start_lock = asyncio.Lock()
         self.reader: asyncio.Task | None = None
@@ -461,17 +528,30 @@ class Worker:
     async def _event(self, j: dict) -> None:
         t = self.turn
         typ = j.get("type")
+        if typ == "stream_event" and (t is None or t.done.is_set()) and self.on_unprompted:
+            # Item 8 (Dec 11): Claude speaking without a question from him (a background job
+            # finished and Claude Code woke it up). Before, this went nowhere; now it becomes an
+            # automatic turn the phone plays as soon as he is not talking.
+            t = self.turn = await self.on_unprompted()
         if typ == "stream_event" and t:
             ev = j.get("event", {})
             et = ev.get("type")
+            dtype = ev.get("delta", {}).get("type") if et == "content_block_delta" else None
+            if dtype == "input_json_delta":
+                t.tool_json += ev["delta"].get("partial_json", "")
+            elif et == "content_block_stop" and t.tool_running and t.tool_json:
+                t.tool_desc = tool_description(t.tool_json)
+                t.tool_json = ""
             if et == "content_block_delta" and ev.get("delta", {}).get("type") == "text_delta":
                 d = ev["delta"]["text"]
+                t.tool_running = False
                 t.full += d
                 if not t.cancelled:
                     await t.sink({"t": "delta", "id": t.id, "text": d})
                     await t.say(t.split.feed(d))
             elif et == "content_block_start" and ev.get("content_block", {}).get("type") == "tool_use":
                 name = ev["content_block"].get("name", "tool")
+                t.tool_running, t.tool_json, t.tool_desc = True, "", tool_description("", name)
                 # a sentence boundary before tools so the acknowledgement is spoken now
                 await t.say(t.split.flush())
                 if not t.full.endswith(" "):
@@ -529,12 +609,31 @@ class Worker:
             if self.confirm_tid:
                 log.info("delete guard: '%s' is a yes to the last question", spoken[:60])
             self.turn = Turn(tid, sink, vo)
+            asyncio.create_task(progress_ticker(self.turn))
             self.last_ask = time.time()
             if self.turn.vo:   # GPU leaves idle clocks while Claude thinks
                 asyncio.create_task(voice.post("/warm", {"engine": self.turn.vo["engine"]}, 10))
             await self._send({"type": "user", "message": {"role": "user", "content": content},
                               "parent_tool_use_id": None})
             log.info("ask %s img=%s: %s", tid, bool(jpeg), text[:120])
+
+    async def add(self, tid: str, text: str) -> bool:
+        """Item 8 (Dec 11): words he said while Claude works go straight in WITHOUT stopping the
+        work (Claude Code reads a mid-turn message at its next step; tested). False if that turn
+        is no longer running (then the caller asks normally)."""
+        t = self.turn
+        if not t or t.id != tid or t.done.is_set() or t.cancelled or not self.alive():
+            return False
+        await self._send({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text":
+                          "(Brandon said this while you were working; it does NOT mean stop unless he says "
+                          "so. Answer it right away in one or two short spoken sentences, then keep going:) "
+                          + text}]}, "parent_tool_use_id": None})
+        log.info("added to %s while it works: %s", tid, text[:120])
+        if t.tool_running:
+            # Claude only reads it once the current step ends; say so instead of going quiet.
+            await t.say(["Got it. I'll answer that as soon as this step finishes."])
+        t.last_spoken = time.monotonic()
+        return True
 
     async def cancel(self, tid: str) -> None:
         t = self.turn
@@ -874,7 +973,22 @@ async def morning(off_for: float, ph, now_pt: dt.datetime) -> None:
         _don["greeting"] = False
 
 
-def turn_sink(tid: str, ws: web.WebSocketResponse):
+async def unprompted_turn() -> Turn:
+    """Item 8: Claude started talking without a question (a background job it started finished).
+    Made into an automatic turn; the phone plays it when he is not talking (or later via resume)."""
+    tid = "bg-" + uuid.uuid4().hex[:10]
+    hub.remember_turn(tid)
+    ph = hub.phone_ws()
+    t = Turn(tid, turn_sink(tid, ph), hub.app.get("voice"))
+    if ph is not None:
+        await _safe_send(ph, {"t": "autoTurn", "id": tid, "why": "update"})   # before its first sentence
+    asyncio.create_task(progress_ticker(t))
+    log.info("Claude is reporting back on its own: %s (phone %s)", tid, "connected" if ph else "NOT connected")
+    hub.event("ask", "(Claude reporting back on its own, e.g. a background job finished)")
+    return t
+
+
+def turn_sink(tid: str, ws: web.WebSocketResponse | None):
     """Sink for a phone question: records the spoken parts of the answer and sends each one to
     whichever phone connection is current (the one that asked may have dropped meanwhile)."""
     mirror = make_sink(None)
@@ -883,7 +997,7 @@ def turn_sink(tid: str, ws: web.WebSocketResponse):
         rec = hub.turns.get(tid)
         if rec is not None and msg.get("t") in ("say", "done", "error"):
             rec["msgs"].append(msg)
-        target = hub.phone_ws() or (ws if not ws.closed else None)
+        target = hub.phone_ws() or (ws if ws is not None and not ws.closed else None)
         if target is not None:
             await _safe_send(target, msg)
         await mirror(msg)
@@ -905,6 +1019,7 @@ async def replay_turn(tid: str, have: int, ws: web.WebSocketResponse) -> int:
 
 
 hub = Hub()
+hub.worker.on_unprompted = unprompted_turn
 
 
 PRONOUNCE_FILE = HERE / "pronounce.json"
@@ -1091,6 +1206,17 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
                 except Exception as e:
                     log.exception("ask failed")
                     await sink({"t": "error", "id": tid, "text": "I couldn't reach my brain process. Try again."})
+            elif t == "add" and j.get("id"):
+                # Item 8: he spoke while Claude works; don't stop the work. If that turn already
+                # ended, it is asked as a normal question under the new id the phone sent.
+                text = (j.get("text") or "").strip()
+                hub.event("ask", "(while working) " + text)
+                if not await hub.worker.add(j["id"], text):
+                    nid = j.get("newId") or uuid.uuid4().hex
+                    hub.remember_turn(nid)
+                    await _safe_send(ws, {"t": "addAsked", "id": j["id"], "newId": nid})
+                    await hub.worker.ask(nid, compose(text, j.get("mode") or "general", ""), None,
+                                         turn_sink(nid, ws), j.get("voice"))
             elif t == "resume" and j.get("id"):
                 # Reconnected mid-answer: send the sentences the phone has not received yet.
                 n = await replay_turn(j["id"], int(j.get("have", -1)), ws)
