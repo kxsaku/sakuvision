@@ -340,35 +340,12 @@ final class SpeechListener: ObservableObject {
     }
   }
 
-  /// Did the recognizer start a new transcription (dropping the earlier words) rather than
-  /// correct its current one? Audio timestamps decide when the recognizer gives them; otherwise
-  /// the text does: a restart shares no opening word and is mostly new words.
+  // Text rules live in TranscriptRules.swift (tested in CI, ios/Tests/main.swift).
   static func isRestart(old: String, new: String, oldStart: TimeInterval, newStart: TimeInterval) -> Bool {
-    let o = words(old), n = words(new)
-    guard !o.isEmpty, !n.isEmpty else { return false }
-    if oldStart > 0, newStart > 0 {
-      return newStart > oldStart + 0.5
-    }
-    if n.first == o.first { return false }
-    // A restart's text is new speech; a correction keeps most of the old words.
-    let oldSet = Set(o)
-    let shared = n.filter { oldSet.contains($0) }.count
-    if Double(shared) >= Double(n.count) * 0.5 { return false }
-    // A correction usually keeps the length; a restart after several words is shorter.
-    return n.count < o.count || o.count >= 2
+    TranscriptRules.isRestart(old: old, new: new, oldStart: oldStart, newStart: newStart)
   }
-
-  static func words(_ s: String) -> [String] {
-    s.lowercased().components(separatedBy: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "'\u{2019}")).inverted)
-      .filter { !$0.isEmpty }
-  }
-
-  static func join(_ a: String, _ b: String) -> String {
-    let a = a.trimmingCharacters(in: .whitespaces), b = b.trimmingCharacters(in: .whitespaces)
-    if a.isEmpty { return b }
-    if b.isEmpty { return a }
-    return a + " " + b
-  }
+  static func words(_ s: String) -> [String] { TranscriptRules.words(s) }
+  static func join(_ a: String, _ b: String) -> String { TranscriptRules.join(a, b) }
 
   /// Word log (build 21): at most every 0.5 s, only the words added since the last line
   /// ("+") or the whole text when the recognizer changed earlier words ("~").

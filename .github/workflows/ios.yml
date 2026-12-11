@@ -63,6 +63,13 @@ jobs:
           sed -i '' 's/^ *//' ../sha256.txt
           shasum -a 256 -c ../sha256.txt
 
+      - name: Unit tests (transcript rules)
+        working-directory: ios
+        run: |
+          mkdir -p build
+          swiftc SakuVision/Audio/TranscriptRules.swift Tests/main.swift -o build/rules-tests
+          build/rules-tests
+
       - name: Generate Xcode project
         working-directory: ios
         run: xcodegen generate
