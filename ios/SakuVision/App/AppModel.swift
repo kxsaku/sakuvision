@@ -117,6 +117,8 @@ final class AppModel: ObservableObject {
   private var toolStarted = false
   private var addendum = ""
   private var gapCheckScheduled = false
+  /// No thinking sound while Claude prepares a greeting he did not ask for.
+  private var quietThinking = false
   private var watchdog: DispatchWorkItem?
   private var stateTimer: Timer?
   private var frameSentForWake = false
@@ -400,6 +402,10 @@ final class AppModel: ObservableObject {
     }
     switch phase {
     case .thinking:
+      if quietThinking {
+        ts.stop(fade: 0.1)
+        return
+      }
       let waiting = (outgoing != nil && !server.isConnected) || outgoing?.toldOffline == true
       ts.start(waiting ? .waiting : .thinking)
     case .speaking:
@@ -746,6 +752,7 @@ final class AppModel: ObservableObject {
     askSentAt = Date()
     currentAskText = text
     toolStarted = false
+    quietThinking = false
     receivedSeqs = []
     answerComplete = false
     let useFrame = settings.useCamera
@@ -792,6 +799,14 @@ final class AppModel: ObservableObject {
   /// turn is NOT cancelled (no half-done actions); the words go in right after the answer.
   /// Guards against background talk: 2+ words, started within 6 s of sending, no wake word.
   private func stitchIfStillThinking(_ raw: String) -> Bool {
+    if quietThinking, receivedSeqs.isEmpty {
+      // He spoke while Claude was preparing a greeting: his words win (the greeting is cancelled).
+      let words = AppModel.stripWakeWord(raw) ?? raw
+      guard words.split(separator: " ").count >= 2 else { return false }
+      trace("he spoke before the greeting: asking his question instead")
+      ask(words)
+      return true
+    }
     guard let id = currentAskID, receivedSeqs.isEmpty, AppModel.stripWakeWord(raw) == nil else { return false }
     let extra = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     let gap = speechStartedAt.timeIntervalSince(askSentAt)
@@ -887,6 +902,14 @@ final class AppModel: ObservableObject {
         if !self.server.isConnected || self.outgoing != nil {
           // Link down: the answer is replayed after the reconnect; keep waiting.
           self.startWatchdog(seconds: 20)
+          return
+        }
+        if self.quietThinking {
+          // A greeting he did not ask for: give up silently.
+          self.currentAskID = nil
+          self.quietThinking = false
+          self.trace("greeting: no answer in time, dropped silently")
+          self.set(.idle)
           return
         }
         self.currentAskID = nil
@@ -993,6 +1016,26 @@ final class AppModel: ObservableObject {
       let audio = (m["audio"] as? String).flatMap { Data(base64Encoded: $0) }
       if audio == nil && settings.usesServerVoice { trace("say seq=\(seq) came without server audio") }
       speaker.enqueue(id: id, seq: seq, text: text, audio: audio)
+    case "autoTurn":
+      // Claude speaks first (build 22: greeting when the glasses go on). Only when idle: never
+      // over a conversation; otherwise the server's turn is cancelled.
+      guard let id else { return }
+      guard phase == .idle, currentAskID == nil, outgoing == nil else {
+        trace("greeting skipped: busy (\(phase.rawValue))")
+        server.send(["t": "cancel", "id": id])
+        return
+      }
+      trace("greeting from Claude (\((m["why"] as? String) ?? "auto"))")
+      currentAskID = id
+      askSentAt = Date()
+      currentAskText = ""
+      receivedSeqs = []
+      answerComplete = false
+      toolStarted = false
+      quietThinking = true
+      armedUntil = .distantPast
+      set(.thinking)
+      startWatchdog(seconds: 30)
     case "phoneRequest":
       // The voice Claude's location tool (build 22): GPS + Apple Maps on this phone.
       guard let rid = m["reqId"] as? String else { return }
@@ -1118,6 +1161,7 @@ final class AppModel: ObservableObject {
         "expertMode": settings.mode,
         "voice": voicePayload,
         "build": Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?",
+        "greeting": settings.greets,
       ],
     ])
   }

@@ -30,6 +30,9 @@ from collections import deque
 from pathlib import Path
 
 from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
+from zoneinfo import ZoneInfo
+
+PT = ZoneInfo("America/Los_Angeles")   # Brandon's time zone (greeting: morning/afternoon/evening)
 
 # ── config ─────────────────────────────────────────────────────────────────
 HERE = Path(__file__).resolve().parent
@@ -647,6 +650,102 @@ async def _safe_send(ws: web.WebSocketResponse, msg: dict) -> None:
 
 TURN_KEEP_S = 15 * 60
 
+# ── greeting when he puts the glasses on (build 22, Brandon Dec 11) ───────
+GREET_AFTER_S = float(os.environ.get("SAKUVISION_GREET_AFTER", 3600))          # only after at least an hour with the glasses off
+GREET_MIN_CONNECTED_S = float(os.environ.get("SAKUVISION_GREET_MIN_CONNECTED", 20))    # not right after the app (re)connected: its first state may be stale
+AUTOHEAL_URL = "http://127.0.0.1:5555/api/autoheal/status"
+AUTOHEAL_KEY_FILE = Path.home() / ".saku-dashboard" / "internal_api.key"
+_don = {"last_on": None, "was_on": None, "connected_at": time.time(), "greeting": False}
+
+
+def donned_changed(donned) -> None:
+    """Track the glasses' worn state from the app's state reports; greet on a long-off -> on."""
+    now = time.time()
+    on = donned is True
+    was = _don["was_on"]
+    _don["was_on"] = on
+    if on and was is not True and _don["last_on"] is not None:
+        off_for = now - _don["last_on"]
+        if off_for >= GREET_AFTER_S:
+            asyncio.create_task(greet(off_for))
+        else:
+            log.info("glasses on after %.0f min off: no greeting (under %d min)", off_for / 60, GREET_AFTER_S // 60)
+    if on:
+        _don["last_on"] = now
+
+
+async def homelab_status() -> dict | None:
+    """Auto-heal's current monitor states (cached by auto-heal; fast). None if unavailable or stale."""
+    try:
+        key = AUTOHEAL_KEY_FILE.read_text().strip()
+        async with ClientSession(timeout=ClientTimeout(total=5)) as s:
+            async with s.get(AUTOHEAL_URL, headers={"X-Internal-Key": key}) as r:
+                d = await r.json()
+    except Exception as e:
+        log.info("greeting: auto-heal status unavailable (%s)", e)
+        return None
+    mons = d.get("monitors") or {}
+    newest = max((m.get("last_check") or 0 for m in mons.values()), default=0)
+    if not mons or time.time() - newest > 600:
+        log.info("greeting: auto-heal status is stale")
+        return None
+    bad = []
+    for k, m in mons.items():
+        if m.get("enabled") is False or m.get("state") in ("healthy", None):
+            continue
+        bad.append({"name": m.get("name") or k, "state": m.get("state"), "failures": m.get("failures"),
+                    "detail": str((m.get("details") or {}).get("message") or "")[:120],
+                    "repairing": bool(m.get("repairing") or m.get("repair_in_progress"))})
+    return {"monitors": len(mons), "not_healthy": bad}
+
+
+async def greet(off_for: float) -> None:
+    ph = hub.phone_ws()
+    why = None
+    if ph is None:
+        why = "app not connected"
+    elif phone_build() < 22:
+        why = "app too old"
+    elif hub.app.get("greeting") is False:
+        why = "greeting turned off in Settings"
+    elif hub.app.get("phase") not in (None, "Ready"):
+        why = f"app busy ({hub.app.get('phase')})"
+    elif hub.worker.turn and not hub.worker.turn.done.is_set():
+        why = "Claude is answering something"
+    elif time.time() - _don["connected_at"] < GREET_MIN_CONNECTED_S:
+        why = "app just connected"
+    elif _don["greeting"]:
+        why = "already greeting"
+    if why:
+        log.info("glasses on after %.1f h: no greeting (%s)", off_for / 3600, why)
+        return
+    status = await homelab_status()
+    if status is None:
+        log.info("glasses on after %.1f h: no greeting (status unknown, not guessing)", off_for / 3600)
+        return
+    _don["greeting"] = True
+    try:
+        tid = "greet-" + uuid.uuid4().hex[:10]
+        hour = dt.datetime.now(PT).hour
+        part = "morning" if 4 <= hour < 12 else "afternoon" if hour < 17 else "evening"
+        text = (
+            "(Automatic, NOT said by Brandon: he just put his glasses on after about "
+            f"{off_for / 3600:.1f} hours off. It is {part} for him. Greet him very briefly, then stop: "
+            f"'Good {part}, sir.' plus at most two short sentences, about ten seconds in all. If nothing below "
+            "is broken, say only that, plainly, e.g. 'Nothing's broken.' Never corny ('all systems green'). If "
+            "something is broken: what it is, and only say it is being fixed if the data shows a repair in "
+            "progress; otherwise say it needs his okay to fix. Do NOT run any tools, check anything else or "
+            "fix anything now. Details only if he asks. Auto-heal monitor data (current states; recovered "
+            "alerts are already healthy and not listed): " + json.dumps(status) + ")")
+        hub.remember_turn(tid)
+        await _safe_send(ph, {"t": "autoTurn", "id": tid, "why": "glasses on"})
+        log.info("greeting %s after %.1f h off (%d monitors not healthy)", tid, off_for / 3600,
+                 len(status["not_healthy"]))
+        hub.event("ask", "(greeting: glasses put on)")
+        await hub.worker.ask(tid, text, None, turn_sink(tid, ph), hub.app.get("voice"))
+    finally:
+        _don["greeting"] = False
+
 
 def turn_sink(tid: str, ws: web.WebSocketResponse):
     """Sink for a phone question: records the spoken parts of the answer and sends each one to
@@ -806,6 +905,7 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
     await ws.prepare(request)
     hub.clients.add(ws)
     hub.last_seen = time.time()
+    _don["connected_at"] = time.time()
     log.info("client connected %s (%d)", request.remote, len(hub.clients))
 
     sink = make_sink(ws)
@@ -886,6 +986,7 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
             elif t == "state":
                 hub.glasses = j.get("glasses") or {}
                 hub.app = j.get("app") or {}
+                donned_changed(hub.glasses.get("donned"))
             elif t == "ping":
                 await ws.send_json({"t": "pong"})
             elif t == "modes":

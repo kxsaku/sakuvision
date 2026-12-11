@@ -59,6 +59,8 @@ struct SettingsView: View {
           Toggle("\"Hey Claude\" over an answer stops it", isOn: $draft.voiceBargeIn)
           Toggle("Hi-fi voice in the glasses", isOn: Binding(
             get: { draft.usesHiFiVoice }, set: { draft.hiFiVoice = $0 }))
+          Toggle("Greet me when I put the glasses on", isOn: Binding(
+            get: { draft.greets }, set: { draft.greetOnWear = $0 }))
           Picker("Thinking sound", selection: Binding(
             get: { draft.thinkingSoundName }, set: { draft.thinkingSound = $0 })) {
             Text("Pulse").tag("pulse")
