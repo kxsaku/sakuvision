@@ -106,6 +106,27 @@ def atv_installing():
     return starts > ends
 
 
+def _ts(s):
+    return datetime.strptime(s[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+
+
+def track_new_apps(st, apps):
+    """Any atvloadly app we have not seen (e.g. app 3 YouTube+, Dec 18 2026) is tracked from its
+    install, which is a full sign. Apps deleted from atvloadly are dropped."""
+    ids = {str(a["ID"]) for a in apps}
+    for a in apps:
+        k = str(a["ID"])
+        if k not in st["apps"] and a.get("enabled", True):
+            st["apps"][k] = {"signed_at": _ts(a.get("installed_date") or a["refreshed_date"]),
+                             "name": a.get("ipa_name")}
+            log(f"now tracking app {k} ({a.get('ipa_name')}), installed {iso(st['apps'][k]['signed_at'])}")
+        if k in st["apps"]:
+            st["apps"][k]["name"] = a.get("ipa_name") or st["apps"][k].get("name")
+    for k in [k for k in st["apps"] if k not in ids]:
+        log(f"app {k} is no longer in atvloadly - dropped")
+        del st["apps"][k]
+
+
 def note_external_installs(st, apps):
     """A new build installed by another session (source build changed) is also a full sign."""
     for a in apps:
@@ -166,6 +187,7 @@ def run():
     except Exception as e:
         log(f"atvloadly unreachable: {e}")
         return
+    track_new_apps(st, apps)
     note_external_installs(st, apps)
     h = sv_health()
     # SakuVision reports its own embedded-profile days; trust it when it is lower.
@@ -185,7 +207,7 @@ def run():
         save(st)
         return
     left_h, app_id = due[0]
-    name = APPS[app_id]
+    name = st["apps"][str(app_id)].get("name") or APPS.get(app_id, f"app {app_id}")
     e = st["apps"][str(app_id)]
     if now() - e.get("last_try", 0) < RETRY_S:
         save(st)
