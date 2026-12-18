@@ -1,0 +1,8 @@
+[Unit]
+Description=SakuVision re-sign guard: full re-sign of the sideloaded iPhone apps before their 7-day signature runs out
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /home/saku/sakuvision/server/resign_guard.py run
+Environment=PATH=/home/saku/.local/bin:/usr/local/bin:/usr/bin:/bin
+TimeoutStartSec=600
