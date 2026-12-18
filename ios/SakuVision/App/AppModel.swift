@@ -114,14 +114,25 @@ final class AppModel: ObservableObject {
   /// whether Claude already started a tool, and words he added while a tool was running.
   private var currentAskText = ""
   private var speechStartedAt = Date.distantPast
+  /// When the live partial last changed (a stale partial means he is not mid-sentence: used to
+  /// decide a background report may play even while the phase is still .listening).
+  private var lastPartialAt = Date.distantPast
   private var toolStarted = false
   private var addendum = ""
   private var gapCheckScheduled = false
   /// No thinking sound while Claude prepares a greeting he did not ask for.
   private var quietThinking = false
   /// Item 8 (Dec 11): Claude's reports after background work that arrived while he was busy;
-  /// claimed (server replays them) as soon as he is not talking.
+  /// claimed as soon as he is not talking.
   private var pendingUpdates: [String] = []
+  /// Build 28 (Dec 18): streamed parts (say/done/working/error) of a background report that has
+  /// NOT been claimed yet are kept here by id instead of being dropped as "id mismatch". When the
+  /// report is claimed they are played in order; a reconnect-safe resume then fills any gap.
+  private var reportBuffer: [String: [[String: Any]]] = [:]
+  /// When the oldest waiting report started waiting (for the escape hatch + self-heal timers).
+  private var reportWaitStart: Date?
+  /// One retry chain for claimPendingUpdate at a time (several call sites must not stack timers).
+  private var reportRetryScheduled = false
   /// Item 8: he cut in while Claude was WORKING (tool running). The work is not stopped: what he
   /// says is added to it ("add"), unless it means stop. Messages for that turn wait meanwhile.
   private var softBargeID: String?
@@ -404,6 +415,12 @@ final class AppModel: ObservableObject {
   /// "waiting" ticks while the question is not delivered; silent while he is talking.
   private func updateThinkingSound() {
     let ts = ThinkingSound.shared
+    if reportWaitingDeadAir {
+      // Item 3: a background report is queued but cannot play yet, and no one is talking.
+      // A soft "waiting" cue so there is never dead air; it stops the moment the report plays.
+      ts.start(.waiting)
+      return
+    }
     if listener.heardSomething && (phase == .thinking || phase == .listening) {
       ts.stop(fade: 0.15)   // he is talking (stitching): keep the mic clear
       return
@@ -638,6 +655,7 @@ final class AppModel: ObservableObject {
   }
 
   private func partialHeard(_ text: String) {
+    lastPartialAt = Date()
     bargeInIfNeeded(text)
     // No photos from words any more (build 15): Claude decides from the conversation and asks the
     // server, which sends takePhoto / grabFrame (see serverMessage).
@@ -755,6 +773,10 @@ final class AppModel: ObservableObject {
   private func askWithoutBubble(_ text: String) { ask(text, bubble: false) }
 
   func ask(_ text: String, forcePhoto: Bool = false, bubble: Bool = true) {
+    // Lost-words audit (build 28): the exact, untruncated text going to the server for this turn.
+    // Pair it with SpeechListener's "wordaudit captured" line (one grep) to prove no words were
+    // lost between what was heard and what was asked. Pure logging.
+    trace("wordaudit sent: \"\(text)\"")
     let line = Line(fromUser: true, text: text)
     if bubble {
       transcript.append(line)
@@ -956,6 +978,13 @@ final class AppModel: ObservableObject {
       heldMessages.append(m)   // he is talking over Claude's work: play it once he is done
       return
     }
+    // Build 28: a background report we have queued but not yet claimed. Its streamed parts used to
+    // be dropped here as "id mismatch" and only recovered by a resume scramble (often stranded in
+    // pure silence). Keep them instead; claimPendingUpdate() plays them in order.
+    if let id, id != currentAskID, reportBuffer[id] != nil, ["say", "done", "error", "working"].contains(t) {
+      reportBuffer[id, default: []].append(m)
+      return
+    }
     switch t {
     case "ready", "modes":
       if let list = m["modes"] as? [[String: Any]] {
@@ -1054,9 +1083,15 @@ final class AppModel: ObservableObject {
       guard let id else { return }
       if (m["why"] as? String) == "update" {
         // Item 8: Claude reporting back on its own (a background job finished). Never dropped:
-        // spoken now if he is not talking, otherwise as soon as he stops.
-        pendingUpdates.append(id)
-        trace("Claude is reporting back on its own (\(id)): \(canTakeUpdateNow ? "speaking it now" : "waiting until he is free")")
+        // spoken now if he is not talking, otherwise buffered and spoken as soon as he is free.
+        if id == currentAskID {
+          // The server re-notified a report we are already playing: resume carries it, ignore.
+          trace("report \(id) re-notified; already playing it")
+          return
+        }
+        if !pendingUpdates.contains(id) { pendingUpdates.append(id) }
+        if reportBuffer[id] == nil { reportBuffer[id] = [] }   // start keeping its streamed parts
+        trace("Claude is reporting back on its own (\(id)): \(canTakeUpdateNow ? "speaking it now" : "buffering until he is free")")
         claimPendingUpdate()
         return
       }
@@ -1111,6 +1146,12 @@ final class AppModel: ObservableObject {
       speaker.markDone(id: id)
       if phase == .thinking {
         // Answer with no speakable text.
+        if id.hasPrefix("bg-") {
+          // Build 28: a background report with nothing to say still has to be acked, or the
+          // server keeps re-notifying it (it only counts a report done once the phone plays it).
+          server.send(["t": "played", "id": id])
+          trace("report \(id) had nothing to say; acked to the server")
+        }
         currentAskID = nil
         followUp()
       }
@@ -1155,6 +1196,13 @@ final class AppModel: ObservableObject {
   }
 
   private func answerSpoken(_ id: String) {
+    // Build 28: a background report finished playing. Tell the server (it only counts a report as
+    // heard once the phone acks it played; otherwise it re-delivers it). This is also what lets the
+    // delete-guard record what he actually heard, so a stranded report can't confirm a deletion.
+    if id.hasPrefix("bg-") {
+      server.send(["t": "played", "id": id])
+      trace("report \(id) finished playing; told the server")
+    }
     // A local notice ("I lost the connection...") while a question waits is not the answer.
     if id.hasPrefix("local-"), outgoing != nil || (currentAskID != nil && phase == .thinking) {
       if phase != .speaking { AudioSessionController.shared.enterListenMode() }
@@ -1180,17 +1228,77 @@ final class AppModel: ObservableObject {
     return phase == .listening && listener.partial.isEmpty && !wakeBarge
   }
 
-  /// Play the oldest waiting background report if he is free; otherwise check again shortly.
+  /// A background report is waiting and nothing is playing or being said: a short cue so there is
+  /// never dead air (item 3). The sound is kept by updateThinkingSound while this stays true.
+  private var reportWaitingDeadAir: Bool {
+    guard !pendingUpdates.isEmpty else { return false }
+    if speaker.isPlayingItem || listener.heardSomething { return false }
+    switch phase {
+    case .listening:
+      // He left a stale partial (otherwise it would be claimable): no one is talking.
+      return !listener.partial.isEmpty && Date().timeIntervalSince(lastPartialAt) >= 1.5
+    case .speaking:
+      // Wedged after the answer finished: nothing has played for a moment and the move back to
+      // idle did not happen. (A turn still working keeps its normal thinking sound in the gaps.)
+      return answerComplete && Date().timeIntervalSince(speaker.lastItemEndedAt) >= 2
+    case .thinking, .idle:
+      return false   // a turn is being answered, or the report is about to be claimed
+    }
+  }
+
+  /// Play the oldest waiting background report if he is free; otherwise keep an audible cue going
+  /// (item 3) and check again shortly, with two escape hatches so a report is never stranded:
+  ///  - item 2: he left a stale partial (listening, no new words ~2 s) -> he is not mid-sentence.
+  ///  - item 4 (self-heal): the phase is wedged past a timeout -> reset and play it.
   private func claimPendingUpdate() {
-    guard let id = pendingUpdates.first else { return }
-    guard canTakeUpdateNow else {
-      Task { @MainActor [weak self] in
-        try? await Task.sleep(nanoseconds: 1_000_000_000)
-        self?.claimPendingUpdate()
-      }
+    guard let id = pendingUpdates.first else {
+      reportWaitStart = nil
+      updateThinkingSound()   // no report waiting: let the cue stop
       return
     }
-    pendingUpdates.removeFirst()
+    if canTakeUpdateNow { claimReport(id); return }
+
+    if reportWaitStart == nil { reportWaitStart = Date() }
+    let waited = Date().timeIntervalSince(reportWaitStart ?? Date())
+
+    // Item 2 escape hatch: a stale partial means he stopped talking. Play the report (never while
+    // he is still speaking: the partial must be unchanged for ~2 s).
+    if waited >= 4, phase == .listening, currentAskID == nil, outgoing == nil, softBargeID == nil,
+       !wakeBarge, !listener.partial.isEmpty, Date().timeIntervalSince(lastPartialAt) >= 2 {
+      trace(String(format: "report %@ waited %.0f s; stale partial %.0f s old: playing it now",
+                   id, waited, Date().timeIntervalSince(lastPartialAt)))
+      armedUntil = .distantPast
+      listener.reset()
+      claimReport(id)
+      return
+    }
+    // Item 4 self-heal: the turn says it is done but we are still stuck in .speaking with nothing
+    // playing (the move back to idle never happened). Drop the stuck turn and play the report.
+    // Gated on answerComplete so a turn that is legitimately mid-work is never cut off.
+    if waited >= 6, phase == .speaking, answerComplete, !speaker.isPlayingItem,
+       Date().timeIntervalSince(speaker.lastItemEndedAt) >= 2 {
+      trace(String(format: "report %@ waited %.0f s; speaking wedged after done: resetting to play it", id, waited))
+      interrupt()
+      claimReport(id)
+      return
+    }
+
+    updateThinkingSound()   // item 3: keep the "waiting" cue on if it is dead air
+    guard !reportRetryScheduled else { return }
+    reportRetryScheduled = true
+    Task { @MainActor [weak self] in
+      try? await Task.sleep(nanoseconds: 1_000_000_000)
+      guard let self else { return }
+      self.reportRetryScheduled = false
+      self.claimPendingUpdate()
+    }
+  }
+
+  /// Take the report: become its turn and play it. Anything buffered for it while we waited is
+  /// played in order; a reconnect-safe resume then asks the server for any part we are missing.
+  private func claimReport(_ id: String) {
+    pendingUpdates.removeAll { $0 == id }
+    reportWaitStart = nil
     trace("speaking Claude's report \(id)")
     currentAskID = id
     askSentAt = Date()
@@ -1200,10 +1308,16 @@ final class AppModel: ObservableObject {
     toolStarted = false
     quietThinking = true
     armedUntil = .distantPast
-    set(.thinking)
+    set(.thinking)   // stops the waiting cue (quietThinking: silent until a sentence arrives)
     startWatchdog(seconds: 120)
-    // Anything already said for it while we waited is replayed; the rest streams in.
-    server.send(["t": "resume", "id": id, "have": -1])
+    let buffered = reportBuffer.removeValue(forKey: id) ?? []
+    if !buffered.isEmpty {
+      trace("playing \(buffered.count) buffered part(s) of report \(id)")
+      for msg in buffered { serverMessage(msg) }
+    }
+    // Ask only for what we do not already have (the phone de-dups say by seq, so a resume that
+    // repeats a buffered part is harmless).
+    server.send(["t": "resume", "id": id, "have": receivedSeqs.max() ?? -1])
   }
 
   /// He cut in while Claude was working: stop the voice, keep the work running, listen.

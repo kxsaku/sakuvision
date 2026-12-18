@@ -18,7 +18,9 @@
     "allow": [
       "mcp__sakuvision__look",
       "mcp__sakuvision__switch_model",
-      "mcp__sakuvision__location"
+      "mcp__sakuvision__location",
+      "Bash(python3 /home/saku/memkit/mem.py search:*)",
+      "Bash(mem search:*)"
     ]
   },
   "hooks": {

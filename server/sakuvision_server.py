@@ -55,6 +55,8 @@ CAMERA_MCP = HERE / "camera_mcp.py"
 PHOTO_TIMEOUT = 9.0           # sharp=true: wait this long for the glasses still photo
 COMPACT_TOKENS = 600_000      # condense the conversation (never restart it) past this, when idle
 COMPACT_IDLE_S = 300          # ...and only after this long with no question
+KEEP_WARM_EVERY = 180         # touch the server-side prompt cache this often while idle (TTL ~5 min)
+KEEP_WARM_WINDOW = 1200       # ...but only for this long after his last real question, then let it cool
 ALLOWED_NETS = [ipaddress.ip_network(n) for n in
                 ("127.0.0.0/8", "::1/128", "100.64.0.0/10", "fd7a:115c:a1e0::/48")]
 WEBHOOKS = Path.home() / ".config/saku-discord/webhooks.json"
@@ -374,6 +376,7 @@ class Worker:
         self.model = self._load_model()
         self.pending: dict[str, asyncio.Future] = {}   # control_request id -> response
         self.last_ask = time.time()
+        self.last_warm = 0.0           # last time the prompt cache was touched (real ask or keep-warm ping)
         # delete guard: the previous spoken answer, and the turn whose question is his "yes" to it
         self.prev_answer = ""
         self.confirm_tid: str | None = None
@@ -442,6 +445,27 @@ class Worker:
                 # hard-deny list and the spoken-yes guard for deletions (delete_guard.py).
                 "--permission-mode", "bypassPermissions",
                 "--settings", str(HERE / "voice-settings.json"),
+                # Latency (Dec 18 2026): load NONE of the three setting sources so the global
+                # memkit UserPromptSubmit recall hook (it fired on every voice turn, adding
+                # 0.26-0.43 s + ~1 KB serially, and was redundant - cwd=/home/saku already loads
+                # CLAUDE.md + MEMORY.md into context) and all account-synced plugins (superpowers,
+                # impeccable, ...) are excluded. cwd here is /home/saku = $HOME, so "project" would
+                # resolve to the SAME ~/.claude/settings.json as "user"; "" is the only value that
+                # drops both. CLAUDE.md + auto-memory still load (cwd-based, not a setting source),
+                # and voice-settings.json is loaded via --settings regardless, so the delete-guard
+                # and spoken-yes guard still fire. Just-in-time recall stays available: Claude runs
+                # `mem.py search` on demand (voice-prompt.md tells it how).
+                "--setting-sources", "",
+                # Keep only the sakuvision MCP below; drop the user MCPs (saku-ops, context7) and
+                # the claude.ai connectors the voice worker never needs.
+                "--strict-mcp-config",
+                # Effort is left ADAPTIVE on purpose (no --effort). The init handshake reports
+                # per_turn_effort_active=true, so Opus already varies effort per turn; forcing a
+                # launch floor like --effort low risks Brandon's no-quality-compromise rule, and
+                # effort cannot be set per turn over stream-json (set_effort is unsupported). The one
+                # working per-turn lever is set_max_thinking_tokens (a future per-turn hook could
+                # sit in ask()); it is left untouched today because it is sticky - there is no clean
+                # "restore adaptive" value, so zeroing it would degrade the next real turn.
                 "--append-system-prompt", (HERE / "voice-prompt.md").read_text(),
                 "--mcp-config", json.dumps({"mcpServers": {"sakuvision": {
                     "command": sys.executable, "args": [str(CAMERA_MCP)],
@@ -576,7 +600,14 @@ class Worker:
                     await alert("limit", f"SakuVision: Claude usage limit hit ({m.group(0)})", 3 * 3600)
                 await t.sink({"t": "error", "id": t.id, "text": msg})
             elif t and not t.cancelled:
-                self.prev_answer = t.full[-600:]
+                # A background (bg-) report on a played-ack-capable phone is NOT counted as spoken
+                # until the phone acks it actually played (see the "played" message). prev_answer
+                # (the delete-guard's record of the last thing he heard) is then set from that ack,
+                # so a stranded report can't make a later "yes" confirm a deletion he never heard.
+                # Normal (phone-asked) turns, and bg turns on older phones, keep immediate behavior.
+                defer = t.id.startswith("bg-") and phone_build() >= PLAYED_ACK_MIN_BUILD
+                if not defer:
+                    self.prev_answer = t.full[-600:]
                 self.limit_until = None
                 await t.say(t.split.flush())
                 await t.drained()
@@ -587,6 +618,13 @@ class Worker:
                 await t.sink({"t": "done", "id": t.id, "text": speakable(t.full),
                               "firstMs": t.audio_first_ms or t.first_ms, "textFirstMs": t.first_ms,
                               "ms": ms})
+                if defer:
+                    rec = hub.turns.get(t.id)
+                    if rec is not None:
+                        rec["answer"] = t.full[-600:]
+                        rec["done_at"] = time.time()
+                    # the phone must ack it actually PLAYED, or we re-deliver it (never re-run)
+                    asyncio.create_task(renotify_unplayed(t.id))
             if t:
                 t.done.set()
 
@@ -610,7 +648,7 @@ class Worker:
                 log.info("delete guard: '%s' is a yes to the last question", spoken[:60])
             self.turn = Turn(tid, sink, vo)
             asyncio.create_task(progress_ticker(self.turn))
-            self.last_ask = time.time()
+            self.last_ask = self.last_warm = time.time()
             if self.turn.vo:   # GPU leaves idle clocks while Claude thinks
                 asyncio.create_task(voice.post("/warm", {"engine": self.turn.vo["engine"]}, 10))
             await self._send({"type": "user", "message": {"role": "user", "content": content},
@@ -671,6 +709,40 @@ class Worker:
                 log.warning("compact did not finish in 10 min")
             log.info("compact finished (%s tokens reported)", self.context_tokens)
             self.context_tokens = 0     # the next answer reports the real (smaller) size
+
+    async def keep_warm(self) -> None:
+        """Keep Anthropic's server-side prompt cache warm during conversational gaps, so a
+        follow-up question does not re-pay the ~16k-token system prefix (the p90 / cold-turn cost).
+        Only a real inference refreshes that cache (control_requests do not hit the model), so this
+        sends one minimal synthetic turn. It is NEVER spoken or logged as a real turn: the Turn is
+        cancelled (like /compact), so no delta/say/working/done reaches the phone, nothing is
+        recorded for replay, and prev_answer is untouched. It never fires while a turn is active,
+        during the greeting/brief, or outside the warm window after his last question."""
+        now = time.time()
+        if (not self.alive() or (self.turn and not self.turn.done.is_set()) or _don["greeting"]
+                or now - self.last_warm < KEEP_WARM_EVERY or now - self.last_ask > KEEP_WARM_WINDOW):
+            return
+        async with self.lock:
+            if (self.turn and not self.turn.done.is_set()) or not self.alive() or _don["greeting"]:
+                return
+            self.last_warm = time.time()
+            t = Turn("keepwarm", self._compact_sink(asyncio.Event()))
+            t.cancelled = True            # nothing from it is spoken or recorded
+            self.turn = t
+            log.debug("keep-warm ping (prompt-cache touch)")
+            await self._send({"type": "user", "message": {"role": "user", "content": [
+                {"type": "text", "text": "(keep-alive ping, not from Brandon. Reply with just "
+                 "\"ok\" and do nothing else: no tools, no memory lookups, no questions.)"}]},
+                "parent_tool_use_id": None})
+        # Wait OUTSIDE the lock so a real question is never blocked behind the ping: a new ask()
+        # cancels this turn (interrupt) in well under a second and we simply stop waiting here.
+        try:
+            await asyncio.wait_for(t.done.wait(), 60)
+        except asyncio.TimeoutError:
+            log.warning("keep-warm ping did not finish in 60 s")
+        finally:
+            if self.turn is t:
+                self.turn = None
 
     @staticmethod
     def _compact_sink(_done: asyncio.Event):
@@ -1018,6 +1090,39 @@ async def replay_turn(tid: str, have: int, ws: web.WebSocketResponse) -> int:
     return n
 
 
+# Played-ack + re-notify (Dec 18): a background report used to be marked "spoken" the moment the
+# server SENT it, even if the phone silently dropped it (currentAskID nil -> "say dropped") and he
+# heard nothing. Now a played-ack-capable phone claims the report and sends {"t":"played","id"}
+# when it finishes playing; until then the report is not counted and gets re-delivered.
+PLAYED_ACK_MIN_BUILD = 28   # first iPhone build that claims bg reports + sends {"t":"played"}
+RENOTIFY_AFTER_S = 12       # how long to wait for a played-ack before re-sending a bg report
+RENOTIFY_MAX = 2            # Brandon: re-notify "once or twice"
+
+
+async def renotify_unplayed(tid: str) -> None:
+    """A background (bg-) report counts as delivered only once the phone plays it and acks
+    {"t":"played","id":tid}. If no ack arrives, re-deliver the SAME recorded report (re-send its
+    autoTurn, then replay its recorded say/done parts) up to RENOTIFY_MAX times. Never re-runs
+    Claude - it only re-sends what was already recorded for this turn."""
+    for attempt in range(1, RENOTIFY_MAX + 1):
+        await asyncio.sleep(RENOTIFY_AFTER_S)
+        rec = hub.turns.get(tid)
+        if rec is None or rec.get("played"):
+            return
+        ph = hub.phone_ws()
+        if ph is None:
+            log.info("bg %s not played and phone not connected (try %d/%d); waiting",
+                     tid, attempt, RENOTIFY_MAX)
+            continue
+        log.info("bg %s not acked as played after %ds; re-notifying phone (try %d/%d)",
+                 tid, RENOTIFY_AFTER_S, attempt, RENOTIFY_MAX)
+        await _safe_send(ph, {"t": "autoTurn", "id": tid, "why": "update"})
+        await replay_turn(tid, -1, ph)
+    rec = hub.turns.get(tid)
+    if rec is not None and not rec.get("played"):
+        log.warning("bg %s still not acked as played after %d re-notifies", tid, RENOTIFY_MAX)
+
+
 hub = Hub()
 hub.worker.on_unprompted = unprompted_turn
 
@@ -1221,6 +1326,19 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
                 # Reconnected mid-answer: send the sentences the phone has not received yet.
                 n = await replay_turn(j["id"], int(j.get("have", -1)), ws)
                 log.info("resume %s after seq %s: replayed %d parts", j["id"], j.get("have"), n)
+            elif t == "played" and j.get("id"):
+                # The phone finished PLAYING this answer out loud (iOS contract: sent especially for
+                # background reports). Marks the turn delivered so the re-notify watchdog stops, and
+                # lets a bg report finally count as "spoken" for the delete guard.
+                rec = hub.turns.get(j["id"])
+                if rec is not None and not rec.get("played"):
+                    rec["played"] = True
+                    log.info("phone played %s", j["id"])
+                    # set prev_answer from the bg report now that he actually heard it - but only if
+                    # no newer question has run since (that turn already set the real prev_answer).
+                    if (j["id"].startswith("bg-") and rec.get("answer")
+                            and hub.worker.last_ask <= rec.get("done_at", 0)):
+                        hub.worker.prev_answer = rec["answer"]
             elif t == "phoneReply" and j.get("reqId"):
                 f = hub.phone_waits.get(j["reqId"])
                 if f and not f.done():
@@ -1579,6 +1697,7 @@ async def housekeeping(_app: web.Application) -> None:
         await asyncio.sleep(60)
         try:
             await hub.worker.maybe_compact()
+            await hub.worker.keep_warm()
             h = json.loads((await health(None)).text)
             d = h["profileDaysLeft"]
             if d is not None and d < 2:

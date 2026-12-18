@@ -476,6 +476,10 @@ final class SpeechListener: ObservableObject {
       if logWords || isAddressed?(text) == true {
         flushWordLog()
         onLog?("heard (\(reason)): \"\(text)\"")
+        // Lost-words audit (build 28): the exact final text the recognizer captured for this turn.
+        // Pair with AppModel's "wordaudit sent" line (one grep) to prove no words were lost between
+        // what was heard and what was asked. Pure logging, no behaviour change.
+        onLog?("wordaudit captured: \"\(text)\"")
       } else {
         onLog?("heard (\(reason)): \(SpeechListener.words(text).count) words, not for Claude (not logged)")
       }
