@@ -15,13 +15,15 @@ struct AppSettings: Codable, Equatable {
   /// Hi-fi Bluetooth (A2DP) while Claude talks; nil (older settings) = on.
   var hiFiVoice: Bool? = nil
   var usesHiFiVoice: Bool { hiFiVoice ?? true }
-  /// Thinking sound: "darklofi", "deeppurr", "orb" or "off"; nil = darklofi.
+  /// Thinking/working sound; nil = dreamscape (build 29, Brandon Dec 18: one ambient bed).
   var thinkingSound: String? = nil
-  /// Build 23 (Brandon picked "Dark lo-fi" Dec 11): old choices (pulse/glass/hum) fall back to it.
-  static let thinkingSounds = ["darklofi", "deeppurr", "orb", "off"]
+  /// One-time adoption of the Dreamscape bed for installs made before build 29.
+  var bedAdopted: Bool? = nil
+  /// "dreamscape" is the long server-hosted bed (pause/resume); the rest are short bundled loops.
+  static let thinkingSounds = ["dreamscape", "darklofi", "deeppurr", "orb", "off"]
   var thinkingSoundName: String {
-    let s = thinkingSound ?? "darklofi"
-    return AppSettings.thinkingSounds.contains(s) ? s : "darklofi"
+    let s = thinkingSound ?? "dreamscape"
+    return AppSettings.thinkingSounds.contains(s) ? s : "dreamscape"
   }
   /// Its loudest volume, 0...1; nil = 0.35.
   var thinkingVolume: Double? = nil
@@ -74,12 +76,28 @@ struct AppSettings: Codable, Equatable {
     return c.url
   }
 
+  /// HTTP base (same host/port) for fetching server-hosted assets like the ambient bed.
+  var httpBaseURL: URL? {
+    var c = URLComponents()
+    c.scheme = "http"
+    c.host = host.trimmingCharacters(in: .whitespaces)
+    c.port = port
+    return c.url
+  }
+
   private static let key = "sakuvision.settings.v1"
 
   static func load() -> AppSettings {
     guard let data = UserDefaults.standard.data(forKey: key),
-      let s = try? JSONDecoder().decode(AppSettings.self, from: data)
+      var s = try? JSONDecoder().decode(AppSettings.self, from: data)
     else { return AppSettings() }
+    // Build 29: Brandon chose Dreamscape as the one ambient bed. Adopt it once for existing
+    // installs (which stored "darklofi"); he can still switch in Settings afterward.
+    if s.bedAdopted != true {
+      s.thinkingSound = "dreamscape"
+      s.bedAdopted = true
+      s.save()
+    }
     return s
   }
 

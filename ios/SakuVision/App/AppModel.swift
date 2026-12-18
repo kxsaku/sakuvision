@@ -994,6 +994,18 @@ final class AppModel: ObservableObject {
         }
         if !modes.contains(where: { $0.id == settings.mode }) && !modes.isEmpty { settings.expertMode = nil }
       }
+      // Build 29: the server tells us which ambient bed to play; fetch + cache it, then hand the
+      // local URL to ThinkingSound so the bed plays (and pause/resumes) from disk.
+      if let bed = m["bed"] as? [String: Any],
+        let name = bed["name"] as? String, let ver = bed["ver"] as? String,
+        let base = settings.httpBaseURL {
+        let token = settings.token
+        Task { @MainActor in
+          if let url = await BedSound.ensureCached(name: name, ver: ver, base: base, token: token) {
+            ThinkingSound.shared.bedURL = url
+          }
+        }
+      }
     case "image":
       // A picture Claude looked at: attach it to the question it is answering.
       guard let b64 = m["jpeg"] as? String, let data = Data(base64Encoded: b64) else { return }

@@ -63,6 +63,7 @@ struct SettingsView: View {
             get: { draft.greets }, set: { draft.greetOnWear = $0 }))
           Picker("Thinking sound", selection: Binding(
             get: { draft.thinkingSoundName }, set: { draft.thinkingSound = $0 })) {
+            Text("Calm Ambient Dreamscape").tag("dreamscape")
             Text("Dark lo-fi").tag("darklofi")
             Text("Deep purr").tag("deeppurr")
             Text("Orb").tag("orb")

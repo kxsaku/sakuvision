@@ -41,6 +41,8 @@ PT = ZoneInfo("America/Los_Angeles")   # Brandon's time zone (greeting: morning/
 # ── config ─────────────────────────────────────────────────────────────────
 HERE = Path(__file__).resolve().parent
 STATE = Path(os.environ.get("SAKUVISION_STATE", Path.home() / ".sakuvision"))
+SOUNDS = STATE / "sounds"            # server-hosted sounds (kept out of the public repo); the app caches them
+BED_SOUND = "waiting-dreamscape.mp3" # the ambient "I'm working" bed; the phone pause/resumes it (Dec 18 2026)
 PORT = int(os.environ.get("SAKUVISION_PORT", "18790"))
 # Default = always the newest Opus (alias). Brandon switches by voice (switch_model tool);
 # the choice is kept in STATE/model.json.
@@ -1225,6 +1227,27 @@ def allowed(request: web.Request) -> bool:
     return hmac.compare_digest(tok.encode(), TOKEN.encode())
 
 
+def bed_descriptor() -> dict | None:
+    """The current ambient bed the app should fetch and cache (name + version for cache-busting)."""
+    p = SOUNDS / BED_SOUND
+    if not p.is_file():
+        return None
+    return {"name": BED_SOUND, "ver": str(int(p.stat().st_mtime))}
+
+
+async def serve_sound(request: web.Request) -> web.StreamResponse:
+    """Serve a file from the private sounds dir (auth + same allow-list as everything else)."""
+    if not allowed(request):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    name = request.match_info.get("name", "")
+    if "/" in name or "\\" in name or ".." in name or not name:
+        return web.json_response({"error": "bad name"}, status=400)
+    p = SOUNDS / name
+    if not p.is_file():
+        return web.json_response({"error": "not found"}, status=404)
+    return web.FileResponse(p, headers={"Cache-Control": "public, max-age=31536000"})
+
+
 async def health(_request: web.Request) -> web.Response:
     pexp = hub.device.get("profileExpires")
     days = None
@@ -1260,7 +1283,7 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
 
     if not hub.worker.alive():
         await hub.worker.start()
-    await ws.send_json({"t": "ready", "session": hub.worker.session_id, "model": MODEL, "modes": MODES})
+    await ws.send_json({"t": "ready", "session": hub.worker.session_id, "model": MODEL, "modes": MODES, "bed": bed_descriptor()})
     try:
         async for m in ws:
             if m.type != WSMsgType.TEXT:
@@ -1731,6 +1754,7 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     app = web.Application(client_max_size=16 * 1024 * 1024)
     app.router.add_get("/health", health)
+    app.router.add_get("/sound/{name}", serve_sound)
     app.router.add_get("/ws", ws_handler)
     app.router.add_get("/dash", dash_page)
     app.router.add_get("/dash/ws", dash_ws)

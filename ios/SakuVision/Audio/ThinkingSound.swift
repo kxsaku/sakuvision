@@ -1,27 +1,42 @@
 import AVFoundation
 
 /// A soft loop that fills the silence while Claude thinks or works (build 22, Brandon Dec 11).
-/// Bundled in the app and played locally, so it starts the moment his message ends, even when
-/// the server is slow or unreachable. A different sound (ticks) means "waiting for the
-/// connection". AVAudioPlayer, not system sounds (those are muted while recording).
+/// Bundled sounds start the moment his message ends, even when the server is slow or unreachable.
+///
+/// The default is the "dreamscape" **bed** (build 29, Brandon Dec 18): one long ambient track,
+/// fetched from the server and cached on the phone, played on a PERSISTENT playhead. While I work
+/// he hears it; when I stop it PAUSES (it does not reset); next time it RESUMES where it left off,
+/// so he never hears the same opening over and over. The short bundled loops (darklofi/deeppurr/orb)
+/// stay selectable and keep their old restart-on-start behaviour.
+/// AVAudioPlayer, not system sounds (those are muted while recording).
 @MainActor
 final class ThinkingSound {
   static let shared = ThinkingSound()
 
   enum Kind: Equatable { case thinking, waiting }
 
-  /// Settings: "darklofi", "deeppurr", "orb" or "off" (build 23).
-  var choice = "darklofi"
+  /// Choices that are long server-hosted "beds" (persistent playhead, pause/resume).
+  static let bedChoices: Set<String> = ["dreamscape"]
+
+  /// Settings: "dreamscape" (default bed), "darklofi", "deeppurr", "orb" or "off".
+  var choice = "dreamscape"
   /// Settings: 0...1, the loudest it gets.
   var volume: Float = 0.35
   var onLog: ((String) -> Void)?
+  /// Local cached file for the current bed, set by AppModel once it has downloaded from the server.
+  var bedURL: URL?
 
   private var player: AVAudioPlayer?
   private var playing: Kind?
   private var startedAt = Date()
   private var softenTask: Task<Void, Never>?
 
+  // The bed lives in its own long-lived player so its playhead survives pause/resume.
+  private var bedPlayer: AVAudioPlayer?
+  private var bedActive = false
+
   var isPlaying: Bool { playing != nil }
+  private var bedSelected: Bool { ThinkingSound.bedChoices.contains(choice) }
 
   private func file(for kind: Kind) -> String? {
     switch kind {
@@ -33,9 +48,17 @@ final class ThinkingSound {
   /// Fade in `kind` (no-op if it is already playing). Waiting is played even when the thinking
   /// sound is off: it tells him the message has not gone out yet.
   func start(_ kind: Kind) {
+    // Bed mode: one ambient track for every "I'm working" moment; resume, never restart.
+    if bedSelected, bedURL != nil {
+      startBed()
+      return
+    }
     guard playing != kind else { return }
     stop(fade: 0.1)
-    guard volume > 0.01, let name = file(for: kind),
+    // A bed is chosen but not cached yet (first launch, server slow): stand in with a bundled loop
+    // so there is never silence; the real bed takes over the next time it starts.
+    let name: String? = bedSelected ? "think-darklofi" : file(for: kind)
+    guard volume > 0.01, let name,
       let url = Bundle.main.url(forResource: name, withExtension: "wav"),
       let p = try? AVAudioPlayer(contentsOf: url)
     else { return }
@@ -61,8 +84,46 @@ final class ThinkingSound {
     }
   }
 
-  /// Fade out and stop.
+  /// Resume (never restart) the ambient bed and fade it in.
+  private func startBed() {
+    guard volume > 0.01, let url = bedURL else { return }
+    // Any bundled loop that was standing in before the bed cached: fade it out first.
+    if player != nil { stop(fade: 0.15) }
+    softenTask?.cancel()
+    softenTask = nil
+    if bedPlayer == nil {
+      guard let p = try? AVAudioPlayer(contentsOf: url) else { return }
+      p.numberOfLoops = -1          // wraps at the end; the playhead persists across pauses
+      p.volume = 0
+      p.prepareToPlay()
+      bedPlayer = p
+    }
+    guard let p = bedPlayer else { return }
+    if !p.isPlaying {
+      guard p.play() else { return }   // resumes from p.currentTime, not from 0
+    }
+    p.setVolume(volume, fadeDuration: 0.4)
+    bedActive = true
+    playing = .thinking               // mark active; the bed ignores the kind distinction
+    onLog?("bed resume @\(Int(p.currentTime))s")
+  }
+
+  /// Fade out and stop. For the bed this PAUSES (keeps the playhead) instead of stopping.
   func stop(fade: Double = 0.25) {
+    if bedActive, let p = bedPlayer {
+      bedActive = false
+      playing = nil
+      softenTask?.cancel()
+      softenTask = nil
+      onLog?("bed pause @\(Int(p.currentTime))s")
+      if fade <= 0.05 { p.pause(); return }
+      p.setVolume(0, fadeDuration: fade)
+      DispatchQueue.main.asyncAfter(deadline: .now() + fade + 0.05) { [weak self] in
+        guard let self, self.bedPlayer === p, !self.bedActive else { return }
+        p.pause()                     // pause, not stop -> currentTime is kept for next resume
+      }
+      return
+    }
     softenTask?.cancel()
     softenTask = nil
     guard let p = player else { return }
@@ -79,9 +140,15 @@ final class ThinkingSound {
   /// Settings preview: four seconds of a sound.
   func preview(_ name: String, volume: Float) {
     stop(fade: 0.05)
-    guard name != "off", let url = Bundle.main.url(forResource: "think-\(name)", withExtension: "wav"),
-      let p = try? AVAudioPlayer(contentsOf: url)
-    else { return }
+    let url: URL?
+    if ThinkingSound.bedChoices.contains(name) {
+      url = bedURL                    // the bed is not bundled; preview the cached file if we have it
+    } else if name != "off" {
+      url = Bundle.main.url(forResource: "think-\(name)", withExtension: "wav")
+    } else {
+      url = nil
+    }
+    guard let url, let p = try? AVAudioPlayer(contentsOf: url) else { return }
     p.volume = volume
     p.play()
     player = p
