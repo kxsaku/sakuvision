@@ -189,6 +189,7 @@ final class AppModel: ObservableObject {
     AudioSessionController.shared.hiFiEnabled = settings.usesHiFiVoice
     ThinkingSound.shared.choice = settings.thinkingSoundName
     ThinkingSound.shared.volume = Float(settings.thinkingSoundVolume)
+    ThinkingSound.shared.cuesEnabled = settings.activityCuesOn
     speaker.configure(voiceIdentifier: settings.voiceIdentifier, rate: settings.speechRate)
     server.update(settings: settings)
     refreshListening()
@@ -1006,6 +1007,20 @@ final class AppModel: ObservableObject {
           }
         }
       }
+      // Build 30: the server also advertises the four per-activity cues (type/read/search/run);
+      // fetch + cache each the same way, then hand the local URLs to ThinkingSound.
+      if let cues = m["cues"] as? [String: Any], let base = settings.httpBaseURL {
+        let token = settings.token
+        Task { @MainActor in
+          for (act, v) in cues {
+            guard let d = v as? [String: Any],
+              let name = d["name"] as? String, let ver = d["ver"] as? String else { continue }
+            if let url = await BedSound.ensureCached(name: name, ver: ver, base: base, token: token) {
+              ThinkingSound.shared.cueURLs[act] = url
+            }
+          }
+        }
+      }
     case "image":
       // A picture Claude looked at: attach it to the question it is answering.
       guard let b64 = m["jpeg"] as? String, let data = Data(base64Encoded: b64) else { return }
@@ -1147,6 +1162,11 @@ final class AppModel: ObservableObject {
     case "working":
       guard id == currentAskID else { return }
       toolStarted = true
+      // Build 30: a short cue for what I'm doing (type/read/search/run), under the bed. Not while
+      // I'm speaking a line (it would clash with my voice); the cue is debounced inside playCue.
+      if let act = m["act"] as? String, !speaker.isPlayingItem {
+        ThinkingSound.shared.playCue(act)
+      }
       updateThinkingSound()
       startWatchdog(seconds: 180)  // tool work can take a while
     case "done":

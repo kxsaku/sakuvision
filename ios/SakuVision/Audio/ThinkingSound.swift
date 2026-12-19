@@ -26,6 +26,55 @@ final class ThinkingSound {
   /// Local cached file for the current bed, set by AppModel once it has downloaded from the server.
   var bedURL: URL?
 
+  // ---- Per-activity cues (build 30, Brandon Dec 19) ----
+  // A short earcon the moment the activity changes (type/read/search/run), layered over the bed so
+  // he can tell what I'm doing by ear. Server-hosted + cached (AppModel fills cueURLs). Each sound's
+  // own level carries Brandon's chosen balance (reading is a whisper, radar louder), so we play at
+  // unity and let the files speak. Debounced so a burst of edits is one cue, not twenty.
+  /// Whether activity cues play at all (Settings; default on).
+  var cuesEnabled = true
+  /// activity ("type"/"read"/"search"/"run") -> cached local file, set by AppModel after download.
+  var cueURLs: [String: URL] = [:]
+  private var cuePlayers: [String: AVAudioPlayer] = [:]
+  private var lastCueAct: String?
+  private var lastCueAt = Date.distantPast
+  /// Minimum gap before the SAME activity cues again (a run of edits = one cue).
+  private let cueSameGap: TimeInterval = 5
+  /// Minimum gap between ANY two cues (avoid rapid-fire when activities alternate fast).
+  private let cueAnyGap: TimeInterval = 0.6
+
+  /// Play the cue for `act` once, respecting the debounce. Caller suppresses it while I'm speaking.
+  func playCue(_ act: String) {
+    guard cuesEnabled, let url = cueURLs[act] else { return }
+    let now = Date()
+    if act == lastCueAct, now.timeIntervalSince(lastCueAt) < cueSameGap { return }
+    if now.timeIntervalSince(lastCueAt) < cueAnyGap { return }
+    let p: AVAudioPlayer
+    if let existing = cuePlayers[act] {
+      p = existing
+    } else {
+      guard let np = try? AVAudioPlayer(contentsOf: url) else { return }
+      np.numberOfLoops = 0
+      np.prepareToPlay()
+      cuePlayers[act] = np
+      p = np
+    }
+    p.volume = 1
+    p.currentTime = 0
+    guard p.play() else { return }
+    lastCueAct = act
+    lastCueAt = now
+    onLog?("cue \(act)")
+  }
+
+  /// Preview one activity cue (Settings).
+  func previewCue(_ act: String) {
+    guard let url = cueURLs[act], let p = try? AVAudioPlayer(contentsOf: url) else { return }
+    cuePlayers[act] = p
+    p.volume = 1
+    p.play()
+  }
+
   private var player: AVAudioPlayer?
   private var playing: Kind?
   private var startedAt = Date()

@@ -309,6 +309,23 @@ TOOL_WORDS = {"Bash": "running a command", "Read": "reading a file", "Edit": "ed
               "WebSearch": "searching the web", "WebFetch": "reading a web page", "Agent": "running a helper",
               "Task": "running a helper"}
 
+# Per-activity sound cue: which of the four cues (if any) a tool maps to, so the app can play
+# a short earcon when the activity changes. Brandon picked each sound (Dec 19 2026): type=mechanical
+# keys, read=soft scroll, search=radar, run=select. Unmapped tools (TodoWrite etc.) play nothing.
+TOOL_ACTIVITY = {
+    "Edit": "type", "Write": "type", "NotebookEdit": "type", "MultiEdit": "type",
+    "Read": "read", "WebFetch": "read", "NotebookRead": "read",
+    "WebSearch": "search", "Grep": "search", "Glob": "search",
+    "Bash": "run", "BashOutput": "run", "Agent": "run", "Task": "run",
+}
+CUE_FILES = {"type": "cue-type.mp3", "read": "cue-read.mp3",
+             "search": "cue-search.mp3", "run": "cue-run.mp3"}
+
+
+def tool_activity(name: str) -> str | None:
+    """Map a raw tool name to one of the four activity cues, or None for no cue."""
+    return TOOL_ACTIVITY.get(name)
+
 
 def _ing(verb: str) -> str:
     v = verb.lower()
@@ -582,7 +599,7 @@ class Worker:
                 await t.say(t.split.flush())
                 if not t.full.endswith(" "):
                     t.full += " "
-                await t.sink({"t": "working", "id": t.id, "what": name})
+                await t.sink({"t": "working", "id": t.id, "what": name, "act": tool_activity(name)})
         elif typ == "control_response":
             rid = (j.get("response") or {}).get("request_id")
             f = self.pending.get(rid)
@@ -1235,6 +1252,17 @@ def bed_descriptor() -> dict | None:
     return {"name": BED_SOUND, "ver": str(int(p.stat().st_mtime))}
 
 
+def cues_descriptor() -> dict:
+    """Per-activity cues the app should fetch+cache: {activity: {name, ver}} for files present.
+    Same mechanism as the bed; ver = mtime so swapping a file on the server re-caches it (no rebuild)."""
+    out = {}
+    for act, fname in CUE_FILES.items():
+        p = SOUNDS / fname
+        if p.is_file():
+            out[act] = {"name": fname, "ver": str(int(p.stat().st_mtime))}
+    return out
+
+
 async def serve_sound(request: web.Request) -> web.StreamResponse:
     """Serve a file from the private sounds dir (auth + same allow-list as everything else)."""
     if not allowed(request):
@@ -1283,7 +1311,8 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
 
     if not hub.worker.alive():
         await hub.worker.start()
-    await ws.send_json({"t": "ready", "session": hub.worker.session_id, "model": MODEL, "modes": MODES, "bed": bed_descriptor()})
+    await ws.send_json({"t": "ready", "session": hub.worker.session_id, "model": MODEL, "modes": MODES,
+                        "bed": bed_descriptor(), "cues": cues_descriptor()})
     try:
         async for m in ws:
             if m.type != WSMsgType.TEXT:

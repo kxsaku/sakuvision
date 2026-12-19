@@ -82,6 +82,12 @@ struct SettingsView: View {
                 })
             }
           }
+          Toggle("Activity cues", isOn: Binding(
+            get: { draft.activityCuesOn }, set: { draft.activityCues = $0 }))
+            .onChange(of: draft.activityCuesOn) { _, on in
+              ThinkingSound.shared.cuesEnabled = on
+              if on { ThinkingSound.shared.previewCue("read") }
+            }
         } header: {
           Text("Behaviour")
         } footer: {

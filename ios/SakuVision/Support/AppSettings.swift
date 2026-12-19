@@ -28,6 +28,10 @@ struct AppSettings: Codable, Equatable {
   /// Its loudest volume, 0...1; nil = 0.35.
   var thinkingVolume: Double? = nil
   var thinkingSoundVolume: Double { thinkingVolume ?? 0.35 }
+  /// Per-activity sound cues (build 30, Brandon Dec 19): a short earcon when the activity changes
+  /// (type/read/search/run), under the bed; nil = on. The four sounds are server-hosted + cached.
+  var activityCues: Bool? = nil
+  var activityCuesOn: Bool { activityCues ?? true }
   /// Brief greeting + status when the glasses go on after an hour or more off (build 22); nil = on.
   var greetOnWear: Bool? = nil
   var greets: Bool { greetOnWear ?? true }
