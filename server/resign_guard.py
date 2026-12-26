@@ -227,9 +227,15 @@ def run():
     st = load() if STATE.exists() else st
     e = st["apps"][str(app_id)]
     if err is None:
-        e.update(signed_at=now(), fails=0, warned_wifi=False, expires=iso(now() + LIFE_H * 3600))
+        was_warned = e.get("warned_wifi") or e.get("warned_fail")
+        e.update(signed_at=now(), fails=0, warned_wifi=False, warned_fail=False,
+                 expires=iso(now() + LIFE_H * 3600))
         e.pop("last_error", None)
         log(f"{name} re-signed, good until {e['expires']}")
+        # drop spoken warnings about this app that are now out of date
+        st["pending_say"] = [m for m in st.get("pending_say", []) if not m.startswith(f"{name} on your iPhone stops")]
+        if was_warned:
+            discord(f"SakuVision re-sign guard: {name} is re-signed, good until {e['expires']}. Nothing to do.")
         if e.pop("announce", False):
             st["pending_say"].append(f"{name} is re-signed and good until {e['expires']}.")
     else:
@@ -246,7 +252,8 @@ def run():
                 e["warned_wifi"] = True
             save(st)
             return
-        if e["fails"] in (1, 3) or left_h < URGENT_H:
+        if e["fails"] == 3 or (left_h < URGENT_H and not e.get("warned_fail")):
+            e["warned_fail"] = left_h < URGENT_H or e.get("warned_fail", False)
             discord(f"SakuVision re-sign guard: re-signing {name} failed ({err}). "
                     f"{left_h:.0f} h left; retrying every {RETRY_S // 60} min while the phone is on Wi-Fi.")
     save(st)
